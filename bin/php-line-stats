@@ -3,6 +3,9 @@
 import json
 from pathlib import Path
 import subprocess
+import sys
+
+BASE = sys.argv[1] if len(sys.argv) > 1 else 'HEAD'
 
 ROOT = Path(__file__).resolve().parent.parent
 GROUPS = {'src': 'Application', 'tests': 'Tests', 'migrations': 'Migrations', 'benchmarks': 'Benchmark'}
@@ -14,13 +17,13 @@ def git(*args):
 def group(path):
     return GROUPS.get(path.split('/')[0]) if path.endswith('.php') else None
 
-for path in git('ls-tree', '-r', '--name-only', 'HEAD').decode().splitlines():
+for path in git('ls-tree', '-r', '--name-only', BASE).decode().splitlines():
     if name := group(path):
-        totals[name]['before'] += len(git('show', 'HEAD:'+path).splitlines())
+        totals[name]['before'] += len(git('show', BASE+':'+path).splitlines())
 for directory, name in GROUPS.items():
     for path in (ROOT / directory).rglob('*.php'):
         totals[name]['after'] += len(path.read_bytes().splitlines())
-for line in git('diff', 'HEAD', '--numstat', '--', '*.php').decode().splitlines():
+for line in git('diff', BASE, '--numstat', '--', '*.php').decode().splitlines():
     added, deleted, path = line.split('\t')
     if name := group(path):
         totals[name]['added'] += int(added)

@@ -1,5 +1,11 @@
 # PHP simplification audit
 
+## Cutover completion accounting (2026-09-10)
+
+After adding audio locking/orphan recovery, password-reset and guarded CI preparation commands, and broader access checks, application PHP is **3,235 lines versus 3,804 originally: 1,357 added, 1,926 deleted, net -569**. The 118 lines added after the simplification snapshot below support these remaining durability/cutover responsibilities. PHP migration wrappers are +89 after consolidating unpublished drafts; tests are +213. Reproduce against the original revision with `bin/php-line-stats e01723e`.
+
+The following sections retain the earlier measurements and explain the original mismatch rather than silently replacing that history.
+
 ## Implemented simplification (2026-09-09)
 
 The application now has **3,117 PHP lines versus 3,804 before the stored-procedure work: 1,239 added, 1,926 deleted, net -687 (-18.1%)**. This includes all new application files and excludes migrations, tests, benchmarks, SQL, templates, configuration, and dependencies. The simplification itself removes 674 net application lines from the audited 3,791-line implementation below.

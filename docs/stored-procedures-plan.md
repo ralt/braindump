@@ -369,3 +369,10 @@ The retained ORM model has been replaced by immutable `App\Model` read models, a
 Uploads, durable audio deletion and orphan cleanup now share a PostgreSQL session advisory lock for each audio path. Orphan cleanup rechecks age and database references while holding the lock, retains recent files for ten minutes, and deletes at most fifty orphans per pass. Independent-connection tests cover active-upload exclusion and lock release on connection closure. Filesystem locks are no longer used for cross-container exclusion.
 
 The unpublished migration drafts have been consolidated into a foundation migration and an atomic domain cutover. Future freezes snapshot only changed routines. `bin/db-dev ci` checks runtime capability separation (including DDL and cross-role access), fresh migration replay and a database-only dump/restore authentication smoke test. `app:reset-password` supports a hidden prompt or stdin for the single-user password cutover. Automated CI can mark only its own empty development database; cloned user-data previews cannot enter the destructive PHPUnit setup.
+
+
+### Preview cutover validated (2026-09-10)
+
+The data-copy preview `sp-cutover-2026-09-10` successfully deployed through the migration and endpoint-access hooks after correcting managed default EXECUTE grants. Copied recording content fingerprints were unchanged. Password reset, real HTTPS login, recording listing/details/status, profile/skill pages, non-admin denial and revocation after another reset passed. A live app/worker probe confirmed shared advisory-lock exclusion; synthetic domain API fixtures passed and were rolled back. The local suite now has 84 SQL assertions and 36 PHP tests / 117 assertions, plus fresh replay and dump/restore checks.
+
+See [preview validation](preview-cutover-validation.md) for exact coverage, deployment findings and limits. Implementation and preview verification are complete for these paths. Production cutover remains a separately authorized operation; no production password reset, database mutation or code deployment was performed.
