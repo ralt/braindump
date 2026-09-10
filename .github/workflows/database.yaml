@@ -15,5 +15,9 @@ jobs:
       - run: composer install --no-interaction --prefer-dist --no-scripts
       - run: bin/db-dev up
       - run: bin/db-dev ci
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test tests/javascript/*.test.cjs
       - if: always()
         run: bin/db-dev down

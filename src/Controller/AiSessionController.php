@@ -67,10 +67,16 @@ final class AiSessionController extends AbstractController
         $parts = [self::SYSTEM_PROMPT];
         foreach ($turn['skills'] as $skill) { $parts[] = sprintf("\n## Skill: %s\n\n%s", $skill['name'], $skill['instructions']); }
         $buffer = '';
+        $lastPublished = 0;
         try {
             foreach ($client->streamCompletion($apiKey, implode("\n", $parts), $turn['history']) as $delta) {
                 $buffer .= $delta;
-                $this->publish($topic, ['type' => 'delta', 'messageId' => $turn['assistant_message_id'], 'content' => $delta]);
+                // Each update repairs a late/reconnected subscriber's entire response.
+                // Bound full-text traffic instead of publishing on every provider token.
+                if (hrtime(true) - $lastPublished >= 250_000_000) {
+                    $this->publish($topic, ['type' => 'snapshot', 'messageId' => $turn['assistant_message_id'], 'content' => $buffer]);
+                    $lastPublished = hrtime(true);
+                }
             }
         } catch (\Throwable $e) {
             $this->sessions->fail($turn['id'], $turn['completion_token']);
@@ -81,7 +87,7 @@ final class AiSessionController extends AbstractController
         // Completion authority is the bounded turn capability, independent of login expiry.
         // A failed/uncertain database commit is never translated into a provider failure.
         if ($this->sessions->finish($turn['id'], $turn['completion_token'], $buffer)) {
-            $this->publish($topic, ['type' => 'done', 'messageId' => $turn['assistant_message_id']]);
+            $this->publish($topic, ['type' => 'done', 'messageId' => $turn['assistant_message_id'], 'content' => $buffer]);
         }
         return new Response(null, 204);
     }
