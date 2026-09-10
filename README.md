@@ -241,6 +241,6 @@ Run `bin/db-dev up` followed by `bin/db-dev ci` for isolated SQL/PHP tests, rout
 
 At deployment, enable pgcrypto and the five restricted PostgreSQL endpoints, run migrations, and run `app:database:check-access --configure`. Old application workers must stop at cutover. Reset the existing account with `php bin/console app:reset-password USER_UUID` (hidden prompt); automation may use `--password-stdin`. The database issues fresh login tokens. Vault retains the encrypted provider keys.
 
-The reconciliation worker recovers missed dispatch, expired attempts, external effects and orphan audio. Upload and cleanup exclusion uses PostgreSQL session locks, including on network storage. Do not use transaction-pooling middleware for these connections.
+The existing Messenger transcription worker also recovers missed dispatch, expired attempts, external effects and orphan audio. It reconciles at startup, after PostgreSQL notifications or a 60-second idle timeout, and every minute between messages. A running transcription delays reconciliation until that message finishes; no separate worker or cron is required. Upload and cleanup exclusion uses PostgreSQL session locks, including on network storage. Do not use transaction-pooling middleware for these connections.
 
 Destructive cloud tests run only on an empty `ci-test-YYYY-MM-DD-HHMMSS` development branch marked by `app:database:prepare-ci`; a data-copy preview uses non-destructive smoke tests instead. Production cutover requires its own explicit deployment approval.
