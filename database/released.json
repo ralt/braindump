@@ -74,5 +74,5 @@
   "routines/work/reindex_search.sql": "3653b559fddd6f19dbdf5313ccef887a1cab0beade8f0eb92fe457fe7c79c278",
   "triggers/immutable_recording_identity.sql": "0726185f040aaa9a08b78c52c0943acf43f6be5ca78ff0e0cfc0161173ae219e",
   "triggers/immutable_skill_owner.sql": "aae082d33da0d753d14ca196fe4642d232386ab4449e889310d1566cf323a566",
-  "routines/work/configure_runtime_grants.sql": "69d7808c0740deba2a25cd5ba9b0995ab72cd77fc0be5a169e500a7253bd33ed"
+  "routines/work/configure_runtime_grants.sql": "d9b098f0f71dd532d98849644ce08e03b4b7c9774b4b0e26ab96a223069599d9"
 }

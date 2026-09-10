@@ -51,6 +51,15 @@ def manifest():
     actual = {str(p.relative_to(ROOT / 'database')) for folder in ['routines', 'triggers'] for p in (ROOT / 'database' / folder).rglob('*.sql')}
     if actual != listed:
         raise RuntimeError(f'Manifest differs from SQL files: {actual ^ listed}')
+    configure = ROOT / 'database/routines/work/configure_runtime_grants.sql'
+    expected = set()
+    for entry in entries:
+        path = ROOT / 'database' / entry['file']
+        if path != configure:
+            expected.update(re.findall(r'GRANT EXECUTE ON FUNCTION [^;]+;', path.read_text()))
+    installed = set(re.findall(r'GRANT EXECUTE ON FUNCTION [^;]+;', configure.read_text()))
+    if expected != installed:
+        raise RuntimeError('Deployment grants differ from routine contracts; update configure_runtime_grants.sql')
     return entries
 
 def literal(value):
