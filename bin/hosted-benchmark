@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Measure full authenticated HTTPS pages on the explicitly named disposable preview."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+from pathlib import Path
+import random
+import re
+import statistics
+import time
+import threading
+import httpx
+
+p = argparse.ArgumentParser(description=__doc__)
+p.add_argument('state', type=Path, help='Private JSON state from hosted-prepare.php; never commit this file')
+p.add_argument('--output', type=Path, required=True)
+p.add_argument('--samples', type=int, default=60)
+p.add_argument('--rounds', type=int, default=3)
+p.add_argument('--workers', type=int, default=4)
+p.add_argument('--control-only', action='store_true', help='Measure unchanged static manifest as a network/router control')
+a = p.parse_args()
+state = json.loads(a.state.read_text())
+base = 'https://sp-cutover-2026-09-10-n2hxmbq-wjav2k32azejk.eu-5.platformsh.site'
+if state['base_url'] != base or state['variant'] not in ('before', 'after'):
+    raise SystemExit('Refusing a non-preview target')
+paths = {'listing':'/', 'details':'/recordings/'+state['recording_id'], 'status':'/api/recordings/'+state['recording_id']+'/status', 'search':'/?q=database'}
+
+def client():
+    return httpx.Client(base_url=base, cookies=state['cookies'], timeout=30, follow_redirects=False, http2=False, trust_env=False)
+
+def measure(c, name):
+    started = time.perf_counter_ns()
+    response = c.get(paths[name])
+    elapsed = (time.perf_counter_ns()-started)/1e6
+    if response.headers.get('x-platform-cache','').upper() == 'HIT':
+        raise RuntimeError('Authenticated page was served from router cache')
+    if response.status_code != 200:
+        raise RuntimeError(f'{name}: HTTP {response.status_code}; benchmark aborted')
+    if name == 'listing' and ('/recordings/'+state['recording_id']) not in response.text:
+        raise RuntimeError('Listing does not contain the expected recording')
+    if name == 'details' and ('/api/recordings/'+state['recording_id']) not in response.text:
+        raise RuntimeError('Details do not contain the expected recording')
+    if name == 'status' and response.json().get('status') not in ('pending','transcribing','completed','failed'):
+        raise RuntimeError('Invalid recording status payload')
+    return elapsed, len(response.content), response.headers.get('x-platform-cache', 'unspecified'), len(set(re.findall(r'href="/recordings/([a-f0-9-]{36})"', response.text)))
+
+def summary(values):
+    values = sorted(values)
+    return {'n':len(values),'median_ms':statistics.median(values),'mean_ms':statistics.mean(values),'p95_ms':values[min(len(values)-1,int(len(values)*.95))]}
+
+if a.control_only:
+    with httpx.Client(base_url=base, timeout=30, http2=False, trust_env=False) as c:
+        samples=[]
+        expected=None
+        for i in range(-10,a.samples):
+            start=time.perf_counter_ns()
+            response=c.get('/manifest.webmanifest')
+            elapsed=(time.perf_counter_ns()-start)/1e6
+            fingerprint=hashlib.sha256(response.content).hexdigest()
+            if response.status_code != 200 or (expected is not None and expected != fingerprint):
+                raise RuntimeError('Static control changed or failed')
+            expected=fingerprint
+            if i >= 0: samples.append(elapsed)
+    a.output.write_text(json.dumps({'variant':state['variant'],'summary':summary(samples),'samples_ms':samples,'content_hash':expected},indent=2)+'\n')
+    print('Static control median: %.1f ms' % statistics.median(samples))
+    raise SystemExit(0)
+
+report = {'variant':state['variant'],'inventory':state['inventory'],'started_utc':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),'method':'External client, HTTPS HTTP/1.1 keepalive, complete response body, authenticated requests; login excluded. Same copied account and cookie across concurrent readers.','sequential':{},'concurrent':{}}
+with client() as c:
+    for name in paths:
+        for _ in range(10): measure(c,name)
+    for round_number in range(a.rounds):
+        order=list(paths);random.Random(round_number).shuffle(order)
+        for name in order:
+            samples=[measure(c,name) for _ in range(a.samples)]
+            result=report['sequential'].setdefault(name, {'rounds':[]})
+            result['rounds'].append({'summary':summary([v[0] for v in samples]),'samples_ms':[v[0] for v in samples],'body_bytes':sorted(set(v[1] for v in samples)),'cache':sorted(set(v[2] for v in samples)),'recording_links':sorted(set(v[3] for v in samples))})
+            print(f'{state["variant"]} round {round_number+1} {name}: {result["rounds"][-1]["summary"]["median_ms"]:.1f} ms',flush=True)
+for name,result in report['sequential'].items():
+    result['summary']=summary([v for r in result['rounds'] for v in r['samples_ms']])
+for name in ('listing','details'):
+    barrier=threading.Barrier(a.workers)
+    def work(_):
+        with client() as c:
+            for _ in range(5): measure(c,name)
+            barrier.wait(timeout=30)
+            return [measure(c,name)[0] for _ in range(a.samples)]
+    start=time.perf_counter()
+    with ThreadPoolExecutor(max_workers=a.workers) as pool: groups=list(pool.map(work,range(a.workers)))
+    samples=[v for g in groups for v in g]
+    report['concurrent'][name]={'workers':a.workers,'summary':summary(samples),'samples_ms':samples,'wall_seconds_including_warmup':time.perf_counter()-start}
+    print(f'{state["variant"]} {a.workers} concurrent {name}: {statistics.median(samples):.1f} ms',flush=True)
+a.output.parent.mkdir(parents=True,exist_ok=True)
+a.output.write_text(json.dumps(report,indent=2)+'\n')
