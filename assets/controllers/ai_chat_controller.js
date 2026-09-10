@@ -15,8 +15,6 @@ export default class extends Controller {
     }
 
     eventSource = null
-    // Track streaming assistant raw text by messageId so we can re-render markdown on each delta
-    assistantRaw = new Map()
     awaitingReply = false
 
     connect() {
@@ -60,7 +58,7 @@ export default class extends Controller {
 
             // Read before rendering: parsing markdown into the element in place overwrites the
             // only copy of the source text in the DOM.
-            const raw = body.textContent
+            const raw = bubble.dataset.clipboardRawValue ?? body.textContent
             this.addCopyButton(bubble, raw)
 
             if (bubble.classList.contains('assistant')) {
@@ -140,23 +138,18 @@ export default class extends Controller {
             if (!this.findBubble(payload.messageId)) {
                 this.appendBubble('user', payload.messageId, payload.content)
             }
-        } else if (payload.type === 'delta') {
+        } else if (payload.type === 'snapshot' || payload.type === 'done') {
+            // A late subscriber can miss any number of updates: every payload contains
+            // the full response so far, and completion contains the committed response.
             let bubble = this.findBubble(payload.messageId)
-            if (!bubble) {
-                bubble = this.appendBubble('assistant', payload.messageId, '')
-                this.assistantRaw.set(payload.messageId, '')
+            if (!bubble) bubble = this.appendBubble('assistant', payload.messageId, '')
+            const raw = payload.content
+            if (typeof raw === 'string') {
+                this.renderMarkdownInto(bubble.querySelector('.chat-bubble-body'), raw)
+                bubble.dataset.clipboardRawValue = raw
             }
-            const body = bubble.querySelector('.chat-bubble-body')
-            const newRaw = (this.assistantRaw.get(payload.messageId) || '') + payload.content
-            this.assistantRaw.set(payload.messageId, newRaw)
-            this.renderMarkdownInto(body, newRaw)
-            // Kept in step with every delta so a copy mid-stream gets what's on screen. The
-            // in-memory map is dropped on 'done', so the attribute is what outlives the stream.
-            bubble.dataset.clipboardRawValue = newRaw
             this.scrollToBottom()
-        } else if (payload.type === 'done') {
-            this.assistantRaw.delete(payload.messageId)
-            this.setSending(false)
+            this.setSending(payload.type !== 'done')
         } else if (payload.type === 'error') {
             this.appendError(payload.message || 'AI request failed')
             this.setSending(false)
@@ -273,7 +266,6 @@ export default class extends Controller {
         if (!response.ok) return
 
         this.messagesTarget.replaceChildren()
-        this.assistantRaw.clear()
         this.setSending(false)
 
         // Reload so the controller re-fires the auto-first-message logic against a now-empty session.
