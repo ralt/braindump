@@ -32,11 +32,13 @@ final class OpenAiCompatibleChatClient implements AiChatClientInterface
             'json' => $body,
             'buffer' => false,
             'timeout' => 300,
+            'max_duration' => 540,
         ]);
 
         $buffer = '';
         foreach ($this->httpClient->stream($response) as $chunk) {
-            if ($chunk->isTimeout() || $chunk->isLast()) {
+            if ($chunk->isTimeout()) { throw new \RuntimeException('AI provider timed out.'); }
+            if ($chunk->isLast()) {
                 continue;
             }
             $buffer .= $chunk->getContent();

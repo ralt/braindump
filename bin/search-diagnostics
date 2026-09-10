@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Capture nested search plans and trigger timings on a guarded disposable database clone."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+
+ROOT = Path(__file__).resolve().parent.parent
+COMPOSE = ['docker','compose','-p','braindump-db-dev','-f',str(ROOT/'compose.database-test.yaml')]
+parser=argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--output', default='benchmarks/search-diagnostics.json')
+args=parser.parse_args()
+def sql(query,db='braindump_test'):
+    result=subprocess.run(COMPOSE+['exec','-T','database-test','psql','-XAtq','-v','ON_ERROR_STOP=1','-U','braindump_test','-d',db],input=query,text=True,capture_output=True)
+    if result.returncode:raise RuntimeError(result.stderr)
+    return result.stdout.strip(),result.stderr
+if sql('SELECT purpose FROM test_guard.identity')[0]!='braindump-disposable-tests':raise RuntimeError('Refusing unmarked database')
+db='braindump_search_'+str(os.getpid())
+report={}
+created=False
+try:
+    sql(f'CREATE DATABASE {db} TEMPLATE braindump_test');created=True
+    sql('ALTER TABLE public.recording SET (autovacuum_enabled=false)',db)
+    sql('TRUNCATE public."user" CASCADE',db)
+    # Same 20,000-recording fixture used by bin/db-benchmark.
+    sql("""
+    INSERT INTO public."user"(id,email,roles,display_name,created_at)
+    SELECT md5('user'||u)::uuid,'bench'||u||'@example.test','[]','Benchmark '||u,now() FROM generate_series(1,20) u;
+    INSERT INTO recording(id,owner_id,title,audio_file_path,mime_type,file_size_bytes,duration_seconds,status,transcription,created_at,updated_at)
+    SELECT md5('recording'||u||':'||i)::uuid,md5('user'||u)::uuid,
+      CASE WHEN i%20=0 THEN 'needle ' ELSE 'recording ' END || i,
+      md5('recording'||u||':'||i)::uuid||'.webm','audio/webm',40000,60,'completed',repeat('A synthetic transcript about database development. ',40),
+      date_trunc('hour',now() AT TIME ZONE 'UTC')-i*interval '1 hour',now()
+    FROM generate_series(1,20) u CROSS JOIN generate_series(1,1000) i;
+    ANALYZE;
+    """,db)
+    token=sql("SELECT auth_token FROM braindump.issue_session(md5('user1')::uuid,'password')",db)[0]
+    query=f"SELECT count(*) FROM braindump.list_recordings('{token}','needle',1000,0);"
+    def plans(query):
+        # Local superuser instrumentation only; never required by runtime application roles.
+        stdout,stderr=sql("""LOAD 'auto_explain'; SET client_min_messages=log;
+          SET auto_explain.log_min_duration=0; SET auto_explain.log_nested_statements=on;
+          SET auto_explain.log_analyze=on; SET auto_explain.log_timing=off;
+          SET auto_explain.log_buffers=on; SET auto_explain.log_format=json;
+        """+query*50,db)
+        parsed=[];decoder=json.JSONDecoder()
+        for match in re.finditer(r'plan:\s*\n(?=\{)',stderr):
+            value,_=decoder.raw_decode(stderr[match.end():]); prefix=stderr[:match.start()].rsplit('duration:',1)[-1]; value['duration_ms']=float(prefix.strip().split()[0]); parsed.append(value)
+        return {'results':stdout.splitlines(),'plans':parsed}
+    report['search']=plans(query)
+    baseline="SELECT r.id FROM public.recording r WHERE r.search_vector @@ plainto_tsquery('english','needle') AND r.owner_id=md5('user1')::uuid ORDER BY ts_rank(r.search_vector,plainto_tsquery('english','needle')) DESC;"
+    report['baseline_ids']=plans(baseline)
+    sql('CREATE EXTENSION IF NOT EXISTS pgstattuple',db)
+    report['gin_before']=json.loads(sql("SELECT row_to_json(x) FROM pgstatginindex('idx_recording_search') x",db)[0])
+    sql('VACUUM ANALYZE public.recording',db)
+    report['gin_after']=json.loads(sql("SELECT row_to_json(x) FROM pgstatginindex('idx_recording_search') x",db)[0])
+    report['search_after_vacuum']=plans(query)
+    report['baseline_ids_after_vacuum']=plans(baseline)
+    # These write probes are rolled back and leave the search data consistent.
+    report['trigger_definition']=sql("SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname='trg_recording_search'",db)[0]
+    report['trigger_enabled_search']=sql('SELECT tgenabled FROM pg_trigger WHERE tgname=\'trg_recording_search\'',db)[0]
+    for label,expression in [('title','title=title'),('status','updated_at=clock_timestamp()')]:
+        for enabled in [True,False]:
+            samples=[]
+            for repeat in range(5):
+                command='ENABLE' if enabled else 'DISABLE'
+                output,_=sql(f"BEGIN; ALTER TABLE public.recording {command} TRIGGER trg_recording_search; EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) UPDATE public.recording SET {expression} WHERE owner_id=md5('user1')::uuid; ROLLBACK;",db)
+                samples.append(json.loads(output)[0])
+            report[f'write_{label}_trigger_{enabled}']=samples
+    # Compare actual changed transcripts with immediate versus deferred index maintenance.
+    for mode in ['on','off']:
+        samples=[]
+        for repeat in range(5):
+            sql('VACUUM ANALYZE public.recording',db)
+            output,_=sql(f"BEGIN; ALTER INDEX public.idx_recording_search SET (fastupdate={mode}); EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) UPDATE public.recording SET transcription=transcription || ' novelword' WHERE owner_id=md5('user1')::uuid; ROLLBACK;",db)
+            samples.append(json.loads(output)[0])
+        report[f'changed_transcript_fastupdate_{mode}']=samples
+    output=ROOT/args.output;output.parent.mkdir(parents=True,exist_ok=True);output.write_text(json.dumps(report,indent=2)+'\n')
+    for label,values in report.items():
+        if isinstance(values,list):print(label, [round(v['Execution Time'],3) for v in values])
+    # Only show the full-text nested SQL plans, not every authorization helper.
+    for entry in report['search']['plans']:
+        if 'search_vector @@' in entry.get('Query Text',''):
+            print(json.dumps(entry,indent=2))
+    print('Saved',output)
+finally:
+    if created:sql(f'DROP DATABASE {db} WITH (FORCE)')

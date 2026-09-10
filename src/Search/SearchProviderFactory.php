@@ -2,14 +2,13 @@
 
 namespace App\Search;
 
-use Doctrine\DBAL\Platforms\SQLitePlatform;
-use Doctrine\ORM\EntityManagerInterface;
+use App\Database\RecordingCommands;
 use Elastic\Elasticsearch\ClientBuilder;
 
 class SearchProviderFactory
 {
     public function __construct(
-        private EntityManagerInterface $em,
+        private RecordingCommands $recordings,
         private string $searchProvider,
         private string $openSearchUrl,
         private string $openSearchIndex,
@@ -25,20 +24,16 @@ class SearchProviderFactory
 
     private function createDefaultProvider(): SearchProviderInterface
     {
-        $platform = $this->em->getConnection()->getDatabasePlatform();
-        if ($platform instanceof SQLitePlatform) {
-            return new SqliteSearchProvider($this->em);
-        }
-
-        return new PostgresSearchProvider($this->em);
+        return new PostgresSearchProvider($this->recordings);
     }
 
     private function createOpenSearchProvider(): OpenSearchProvider
     {
         $client = ClientBuilder::create()
             ->setHosts([$this->openSearchUrl])
+            ->setHttpClientOptions(['timeout' => 60])
             ->build();
 
-        return new OpenSearchProvider($client, $this->em, $this->openSearchIndex);
+        return new OpenSearchProvider($client, $this->recordings, $this->openSearchIndex);
     }
 }

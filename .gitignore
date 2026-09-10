@@ -30,3 +30,18 @@ storage/
 
 # Auto-generated Symfony config reference (regenerated on every cache build; unused here — YAML config, no psalm/phpstan)
 /config/reference.php
+
+# Raw benchmark samples are archived as gzip; summaries remain readable in docs.
+/benchmarks/results-read-optimized-repeat.json
+/benchmarks/results-search-fresh.json
+/benchmarks/results.json
+/benchmarks/search-diagnostics-current.json
+/benchmarks/results-simplified.json
+/benchmarks/search-diagnostics-plans.json
+/benchmarks/results-search-immediate-index.json
+/benchmarks/results-search-settled.json
+/benchmarks/results-repeat.json
+/benchmarks/results-read-optimized.json
+/benchmarks/results-simplified-final.json
+/benchmarks/search-diagnostics.json
+/benchmarks/search-index-write-cost.json

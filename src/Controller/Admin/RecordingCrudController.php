@@ -1,48 +1,34 @@
 <?php
 
+declare(strict_types=1);
+
 namespace App\Controller\Admin;
 
-use App\Entity\Recording;
-use App\Enum\RecordingStatus;
-use EasyCorp\Bundle\EasyAdminBundle\Config\Action;
-use EasyCorp\Bundle\EasyAdminBundle\Config\Actions;
-use EasyCorp\Bundle\EasyAdminBundle\Config\Crud;
-use EasyCorp\Bundle\EasyAdminBundle\Controller\AbstractCrudController;
-use EasyCorp\Bundle\EasyAdminBundle\Field\AssociationField;
-use EasyCorp\Bundle\EasyAdminBundle\Field\ChoiceField;
-use EasyCorp\Bundle\EasyAdminBundle\Field\DateTimeField;
-use EasyCorp\Bundle\EasyAdminBundle\Field\IdField;
-use EasyCorp\Bundle\EasyAdminBundle\Field\IntegerField;
-use EasyCorp\Bundle\EasyAdminBundle\Field\TextareaField;
-use EasyCorp\Bundle\EasyAdminBundle\Field\TextField;
+use App\Database\AuthSessions;
+use App\Database\Connections;
+use App\Model\Recording;
+use Symfony\Bundle\FrameworkBundle\Controller\AbstractController;
+use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\Routing\Attribute\Route;
 
-class RecordingCrudController extends AbstractCrudController
+final class RecordingCrudController extends AbstractController
 {
-    public static function getEntityFqcn(): string
-    {
-        return Recording::class;
-    }
+    public function __construct(private Connections $connections, private AuthSessions $sessions) {}
 
-    public function configureActions(Actions $actions): Actions
+    #[Route('/admin/recording', name: 'admin_recordings', methods: ['GET', 'POST'])]
+    public function recordings(Request $request): Response
     {
-        return $actions
-            ->disable(Action::NEW, Action::DELETE);
-    }
-
-    public function configureCrud(Crud $crud): Crud
-    {
-        return $crud->setDefaultSort(['createdAt' => 'DESC']);
-    }
-
-    public function configureFields(string $pageName): iterable
-    {
-        yield IdField::new('id')->hideOnForm();
-        yield TextField::new('title');
-        yield AssociationField::new('owner');
-        yield ChoiceField::new('status')->hideOnForm()->setChoices(RecordingStatus::cases());
-        yield IntegerField::new('fileSizeBytes', 'Size (bytes)')->hideOnForm();
-        yield IntegerField::new('durationSeconds', 'Duration (s)')->hideOnForm();
-        yield TextareaField::new('transcription')->hideOnIndex();
-        yield DateTimeField::new('createdAt')->hideOnForm();
+        $this->denyAccessUnlessGranted('ROLE_ADMIN');
+        $db = $this->connections->get();
+        if ($request->isMethod('POST')) {
+            if (!$this->isCsrfTokenValid('admin-recordings', $request->request->getString('_token'))) {
+                throw $this->createAccessDeniedException('Invalid CSRF token.');
+            }
+            $db->executeQuery('SELECT braindump.admin_update_recording(?, ?, ?, ?)', [$this->sessions->token(), $request->request->getString('id'), $request->request->getString('title'), $request->request->getString('transcription')]);
+            return $this->redirectToRoute('admin_recordings');
+        }
+        $rows = $db->fetchAllAssociative('SELECT * FROM braindump.admin_list_recordings(?)', [$this->sessions->token()]);
+        return $this->render('admin/recordings.html.twig', ['recordings' => array_map(Recording::fromDatabase(...), $rows)]);
     }
 }

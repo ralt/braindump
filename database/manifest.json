@@ -1,0 +1,310 @@
+[
+  {
+    "file": "routines/recordings/recording_charge_seconds.sql",
+    "signature": "braindump.recording_charge_seconds(bigint,integer)"
+  },
+  {
+    "file": "triggers/recording_search_update.sql",
+    "signature": "public.recording_search_update()",
+    "relation": "public.recording"
+  },
+  {
+    "file": "triggers/notify_messenger_messages.sql",
+    "signature": "public.notify_messenger_messages()",
+    "relation": "public.messenger_messages"
+  },
+  {
+    "file": "routines/auth/hash_password.sql",
+    "signature": "braindump.hash_password(text)"
+  },
+  {
+    "file": "routines/auth/require_actor.sql",
+    "signature": "braindump.require_actor(text)"
+  },
+  {
+    "file": "routines/auth/issue_session.sql",
+    "signature": "braindump.issue_session(uuid,text)"
+  },
+  {
+    "file": "routines/auth/authenticate_password.sql",
+    "signature": "braindump.authenticate_password(text,text)"
+  },
+  {
+    "file": "routines/auth/resolve_session.sql",
+    "signature": "braindump.resolve_session(text)"
+  },
+  {
+    "file": "routines/auth/read_actor.sql",
+    "signature": "braindump.read_actor(text)"
+  },
+  {
+    "file": "routines/auth/read_admin.sql",
+    "signature": "braindump.read_admin(text)"
+  },
+  {
+    "file": "routines/auth/revoke_session.sql",
+    "signature": "braindump.revoke_session(text)"
+  },
+  {
+    "file": "routines/users/provision_user.sql",
+    "signature": "braindump.provision_user(uuid,text,text,text,boolean)"
+  },
+  {
+    "file": "routines/users/update_user_profile.sql",
+    "signature": "braindump.update_user_profile(text,text)"
+  },
+  {
+    "file": "routines/users/change_password.sql",
+    "signature": "braindump.change_password(text,text,text)"
+  },
+  {
+    "file": "routines/users/set_ai_credentials.sql",
+    "signature": "braindump.set_ai_credentials(text,text,text)"
+  },
+  {
+    "file": "routines/users/get_ai_credentials.sql",
+    "signature": "braindump.get_ai_credentials(text)"
+  },
+  {
+    "file": "routines/auth/require_admin.sql",
+    "signature": "braindump.require_admin(text)"
+  },
+  {
+    "file": "routines/users/reset_user_password.sql",
+    "signature": "braindump.reset_user_password(uuid,text)"
+  },
+  {
+    "file": "routines/users/admin_reset_password.sql",
+    "signature": "braindump.admin_reset_password(text,uuid,text)"
+  },
+  {
+    "file": "routines/users/admin_create_user.sql",
+    "signature": "braindump.admin_create_user(text,uuid,text,text,text,boolean)"
+  },
+  {
+    "file": "routines/users/admin_update_user.sql",
+    "signature": "braindump.admin_update_user(text,uuid,text,text,boolean,boolean)"
+  },
+  {
+    "file": "routines/users/admin_list_users.sql",
+    "signature": "braindump.admin_list_users(text)"
+  },
+  {
+    "file": "routines/auth/list_sessions.sql",
+    "signature": "braindump.list_sessions(text)"
+  },
+  {
+    "file": "routines/auth/revoke_all_sessions.sql",
+    "signature": "braindump.revoke_all_sessions(text)"
+  },
+  {
+    "file": "routines/auth/rotate_session.sql",
+    "signature": "braindump.rotate_session(text)"
+  },
+  {
+    "file": "routines/auth/authenticate_oidc.sql",
+    "signature": "braindump.authenticate_oidc(text,text,text,text)"
+  },
+  {
+    "file": "routines/users/admin_link_oidc.sql",
+    "signature": "braindump.admin_link_oidc(text,uuid,text,text)"
+  },
+  {
+    "file": "routines/work/schedule_effect.sql",
+    "signature": "braindump.schedule_effect(text,text)"
+  },
+  {
+    "file": "routines/work/schedule_search.sql",
+    "signature": "braindump.schedule_search(uuid)"
+  },
+  {
+    "file": "routines/recordings/require_recording.sql",
+    "signature": "braindump.require_recording(text,uuid)"
+  },
+  {
+    "file": "routines/recordings/read_recording_owner.sql",
+    "signature": "braindump.read_recording_owner(text,uuid)"
+  },
+  {
+    "file": "routines/recordings/quota_remaining_at.sql",
+    "signature": "braindump.quota_remaining_at(uuid,timestamptz)"
+  },
+  {
+    "file": "routines/recordings/recording_quota_remaining.sql",
+    "signature": "braindump.recording_quota_remaining(text)"
+  },
+  {
+    "file": "routines/recordings/create_recording.sql",
+    "signature": "braindump.create_recording(text,uuid,text,text,text,bigint,integer,text)"
+  },
+  {
+    "file": "routines/recordings/retry_recording.sql",
+    "signature": "braindump.retry_recording(text,uuid)"
+  },
+  {
+    "file": "routines/recordings/remove_recording.sql",
+    "signature": "braindump.remove_recording(uuid)"
+  },
+  {
+    "file": "routines/recordings/delete_recording.sql",
+    "signature": "braindump.delete_recording(text,uuid)"
+  },
+  {
+    "file": "routines/recordings/claim_recording.sql",
+    "signature": "braindump.claim_recording(uuid)"
+  },
+  {
+    "file": "routines/recordings/complete_recording.sql",
+    "signature": "braindump.complete_recording(uuid,uuid,text,text)"
+  },
+  {
+    "file": "routines/recordings/fail_recording.sql",
+    "signature": "braindump.fail_recording(uuid,uuid,text)"
+  },
+  {
+    "file": "routines/recordings/get_recording.sql",
+    "signature": "braindump.get_recording(text,uuid)"
+  },
+  {
+    "file": "routines/recordings/list_recordings.sql",
+    "signature": "braindump.list_recordings(text,text,integer,integer)"
+  },
+  {
+    "file": "routines/recordings/worker_get_recording.sql",
+    "signature": "braindump.worker_get_recording(uuid)"
+  },
+  {
+    "file": "routines/recordings/admin_list_recordings.sql",
+    "signature": "braindump.admin_list_recordings(text)"
+  },
+  {
+    "file": "routines/recordings/admin_update_recording.sql",
+    "signature": "braindump.admin_update_recording(text,uuid,text,text)"
+  },
+  {
+    "file": "routines/recordings/admin_delete_recording.sql",
+    "signature": "braindump.admin_delete_recording(text,uuid)"
+  },
+  {
+    "file": "routines/work/due_recordings.sql",
+    "signature": "braindump.due_recordings()"
+  },
+  {
+    "file": "routines/work/record_dispatched.sql",
+    "signature": "braindump.record_dispatched(uuid)"
+  },
+  {
+    "file": "routines/work/claim_external_work.sql",
+    "signature": "braindump.claim_external_work()"
+  },
+  {
+    "file": "routines/work/finish_external_work.sql",
+    "signature": "braindump.finish_external_work(uuid,uuid,bigint,text)"
+  },
+  {
+    "file": "routines/work/purge_auth_sessions.sql",
+    "signature": "braindump.purge_auth_sessions()"
+  },
+  {
+    "file": "routines/work/audio_is_referenced.sql",
+    "signature": "braindump.audio_is_referenced(text)"
+  },
+  {
+    "file": "routines/skills/write_skill.sql",
+    "signature": "braindump.write_skill(text,uuid,text,text,boolean)"
+  },
+  {
+    "file": "routines/skills/create_skill.sql",
+    "signature": "braindump.create_skill(text,uuid,text,text)"
+  },
+  {
+    "file": "routines/skills/update_skill.sql",
+    "signature": "braindump.update_skill(text,uuid,text,text)"
+  },
+  {
+    "file": "routines/skills/delete_skill.sql",
+    "signature": "braindump.delete_skill(text,uuid)"
+  },
+  {
+    "file": "routines/skills/list_skills.sql",
+    "signature": "braindump.list_skills(text)"
+  },
+  {
+    "file": "routines/skills/get_skill.sql",
+    "signature": "braindump.get_skill(text,uuid)"
+  },
+  {
+    "file": "routines/chat/require_chat.sql",
+    "signature": "braindump.require_chat(text,uuid)"
+  },
+  {
+    "file": "routines/chat/read_chat_owner.sql",
+    "signature": "braindump.read_chat_owner(text,uuid)"
+  },
+  {
+    "file": "routines/chat/set_session_skills.sql",
+    "signature": "braindump.set_session_skills(text,uuid,jsonb)"
+  },
+  {
+    "file": "routines/chat/start_ai_session.sql",
+    "signature": "braindump.start_ai_session(text,uuid,jsonb,uuid)"
+  },
+  {
+    "file": "routines/chat/get_ai_session.sql",
+    "signature": "braindump.get_ai_session(text,uuid)"
+  },
+  {
+    "file": "routines/chat/get_recording_chat.sql",
+    "signature": "braindump.get_recording_chat(text,uuid)"
+  },
+  {
+    "file": "routines/chat/begin_ai_turn.sql",
+    "signature": "braindump.begin_ai_turn(text,uuid,uuid,text)"
+  },
+  {
+    "file": "routines/chat/end_ai_turn.sql",
+    "signature": "braindump.end_ai_turn(uuid,text)"
+  },
+  {
+    "file": "routines/chat/finish_ai_turn.sql",
+    "signature": "braindump.finish_ai_turn(uuid,text,text)"
+  },
+  {
+    "file": "routines/chat/fail_ai_turn.sql",
+    "signature": "braindump.fail_ai_turn(uuid,text)"
+  },
+  {
+    "file": "routines/chat/cancel_ai_turn.sql",
+    "signature": "braindump.cancel_ai_turn(text,uuid)"
+  },
+  {
+    "file": "routines/chat/clear_ai_session.sql",
+    "signature": "braindump.clear_ai_session(text,uuid)"
+  },
+  {
+    "file": "routines/work/abandon_ai_turns.sql",
+    "signature": "braindump.abandon_ai_turns()"
+  },
+  {
+    "file": "routines/work/configure_search.sql",
+    "signature": "braindump.configure_search(boolean)"
+  },
+  {
+    "file": "routines/work/reindex_search.sql",
+    "signature": "braindump.reindex_search()"
+  },
+  {
+    "file": "triggers/immutable_recording_identity.sql",
+    "signature": "public.immutable_recording_identity()",
+    "relation": "public.recording"
+  },
+  {
+    "file": "triggers/immutable_skill_owner.sql",
+    "signature": "public.immutable_skill_owner()",
+    "relation": "public.skill"
+  },
+  {
+    "file": "routines/work/configure_runtime_grants.sql",
+    "signature": "braindump.configure_runtime_grants()"
+  }
+]

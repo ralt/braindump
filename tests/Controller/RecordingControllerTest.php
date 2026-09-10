@@ -2,52 +2,26 @@
 
 namespace App\Tests\Controller;
 
-use App\Entity\Recording;
-use App\Entity\User;
+use App\Model\Recording;
+use App\Model\User;
 use App\Enum\RecordingStatus;
 use App\Tests\DatabaseTestCase;
-use Doctrine\ORM\EntityManagerInterface;
 use Symfony\Component\HttpFoundation\File\UploadedFile;
 use Symfony\Component\Uid\Uuid;
 
 class RecordingControllerTest extends DatabaseTestCase
 {
-    private function createUser(EntityManagerInterface $em, string $email = 'test@example.com'): User
+    private function createUser(string $email = 'test@example.com'): User
     {
-        $user = new User();
-        $user->setEmail($email);
-        $user->setDisplayName('Test User');
-        $user->setPassword(
-            static::getContainer()->get('security.user_password_hasher')->hashPassword($user, 'password')
-        );
-        $em->persist($user);
-        $em->flush();
-
-        return $user;
+        return $this->fixtures()->user(email: $email);
     }
 
-    private function createRecording(EntityManagerInterface $em, User $owner, RecordingStatus $status = RecordingStatus::Completed): Recording
+    private function createRecording(User $owner, RecordingStatus $status = RecordingStatus::Completed, ?int $duration = null): Recording
     {
-        $recording = new Recording();
-        $recording->setOwner($owner);
-        $recording->setTitle('Test Recording');
-        $recording->setMimeType('audio/webm');
-        $recording->setFileSizeBytes(0);
-        $recording->setStatus($status);
-        $recording->setTranscription('Test transcription text');
-
-        $filename = $recording->getId() . '.webm';
-        $recording->setAudioFilePath($filename);
-
+        $recording = $this->fixtures()->recording($owner, ['status' => $status->value, 'duration_seconds' => $duration]);
         $audioDir = static::getContainer()->getParameter('app.audio_storage_path');
-        if (!is_dir($audioDir)) {
-            mkdir($audioDir, 0777, true);
-        }
-        touch($audioDir . '/' . $filename);
-
-        $em->persist($recording);
-        $em->flush();
-
+        if (!is_dir($audioDir)) { mkdir($audioDir, 0777, true); }
+        touch($audioDir.'/'.$recording->audioFilePath);
         return $recording;
     }
 
@@ -61,19 +35,31 @@ class RecordingControllerTest extends DatabaseTestCase
     public function testIndexReturnsOkForAuthenticatedUser(): void
     {
         $client = static::createClient();
-        $em = static::getContainer()->get(EntityManagerInterface::class);
-        $user = $this->createUser($em);
+        $user = $this->createUser();
 
         $client->loginUser($user);
         $client->request('GET', '/');
         $this->assertResponseIsSuccessful();
     }
 
+    public function testSearchReturnsOnlyOwnedMatchesWithoutListingPagination(): void
+    {
+        $client = static::createClient();
+        $user = $this->createUser();
+        $this->fixtures()->recording($user, ['title' => 'Needle owned']);
+        $this->fixtures()->recording($this->createUser('other@example.com'), ['title' => 'Needle foreign']);
+        $client->loginUser($user);
+        // Search has no page selector: an unrelated listing page must not run a second query.
+        $client->request('GET', '/?q=needle&page=100000000');
+        $this->assertResponseIsSuccessful();
+        $this->assertSelectorTextContains('body', 'Needle owned');
+        $this->assertSelectorTextNotContains('body', 'Needle foreign');
+    }
+
     public function testUploadCreatesRecording(): void
     {
         $client = static::createClient();
-        $em = static::getContainer()->get(EntityManagerInterface::class);
-        $user = $this->createUser($em);
+        $user = $this->createUser();
         $client->loginUser($user);
 
         $audioFile = new UploadedFile(
@@ -97,17 +83,15 @@ class RecordingControllerTest extends DatabaseTestCase
         $this->assertEquals('pending', $data['status']);
 
         // Only the browser ever knows the length, so losing it on upload loses it for good.
-        $freshEm = static::getContainer()->get(EntityManagerInterface::class);
-        $stored = $freshEm->find(Recording::class, Uuid::fromString($data['id']));
-        $this->assertSame(754, $stored->getDurationSeconds());
+        $stored = $this->fixtures()->recordingById(Uuid::fromString($data['id']));
+        $this->assertSame(754, $stored->durationSeconds);
         $this->assertSame('12m 34s', $stored->getDurationLabel());
     }
 
     public function testUploadIgnoresImplausibleDuration(): void
     {
         $client = static::createClient();
-        $em = static::getContainer()->get(EntityManagerInterface::class);
-        $user = $this->createUser($em);
+        $user = $this->createUser();
         $client->loginUser($user);
 
         $audioFile = new UploadedFile(
@@ -126,9 +110,8 @@ class RecordingControllerTest extends DatabaseTestCase
 
         $this->assertResponseStatusCodeSame(201);
         $data = json_decode($client->getResponse()->getContent(), true);
-        $freshEm = static::getContainer()->get(EntityManagerInterface::class);
-        $stored = $freshEm->find(Recording::class, Uuid::fromString($data['id']));
-        $this->assertNull($stored->getDurationSeconds());
+        $stored = $this->fixtures()->recordingById(Uuid::fromString($data['id']));
+        $this->assertNull($stored->durationSeconds);
         $this->assertSame('', $stored->getDurationLabel());
     }
 
@@ -139,10 +122,8 @@ class RecordingControllerTest extends DatabaseTestCase
     public function testUploadIsRefusedOnceTheDailyLimitIsSpent(): void
     {
         $client = static::createClient();
-        $em = static::getContainer()->get(EntityManagerInterface::class);
-        $user = $this->createUser($em);
-        $this->createRecording($em, $user)->setDurationSeconds(24 * 3600);
-        $em->flush();
+        $user = $this->createUser();
+        $this->createRecording($user, duration: 24 * 3600);
 
         $client->loginUser($user);
         $client->request('POST', '/api/recordings', ['duration' => '1'], ['audio' => $this->uploadedAudio()]);
@@ -150,7 +131,7 @@ class RecordingControllerTest extends DatabaseTestCase
         $this->assertResponseStatusCodeSame(429);
         $this->assertStringContainsString('Daily recording limit', $client->getResponse()->getContent());
         // Refused before the file is moved into place — nothing is stored for a rejected upload.
-        $this->assertCount(1, $em->getRepository(Recording::class)->findBy(['owner' => $user]));
+        $this->assertSame(1, (int) $this->fixtures()->db->fetchOne('SELECT count(*) FROM recording WHERE owner_id=?', [(string) $user->id]));
     }
 
     /**
@@ -160,12 +141,10 @@ class RecordingControllerTest extends DatabaseTestCase
     public function testAnUnderstatedDurationIsChargedByFileSize(): void
     {
         $client = static::createClient();
-        $em = static::getContainer()->get(EntityManagerInterface::class);
-        $user = $this->createUser($em);
+        $user = $this->createUser();
 
         // One second short of the limit, so anything charged above a second is refused.
-        $this->createRecording($em, $user)->setDurationSeconds(24 * 3600 - 1);
-        $em->flush();
+        $this->createRecording($user, duration: 24 * 3600 - 1);
 
         $client->loginUser($user);
         $client->request('POST', '/api/recordings', ['duration' => '1'], [
@@ -179,10 +158,8 @@ class RecordingControllerTest extends DatabaseTestCase
     public function testUploadIsAllowedWhileUnderTheDailyLimit(): void
     {
         $client = static::createClient();
-        $em = static::getContainer()->get(EntityManagerInterface::class);
-        $user = $this->createUser($em);
-        $this->createRecording($em, $user)->setDurationSeconds(3600);
-        $em->flush();
+        $user = $this->createUser();
+        $this->createRecording($user, duration: 3600);
 
         $client->loginUser($user);
         $client->request('POST', '/api/recordings', ['duration' => '600'], ['audio' => $this->uploadedAudio()]);
@@ -194,12 +171,10 @@ class RecordingControllerTest extends DatabaseTestCase
     public function testTheDailyLimitIsPerUser(): void
     {
         $client = static::createClient();
-        $em = static::getContainer()->get(EntityManagerInterface::class);
-        $heavy = $this->createUser($em, 'heavy@example.com');
-        $this->createRecording($em, $heavy)->setDurationSeconds(24 * 3600);
-        $em->flush();
+        $heavy = $this->createUser('heavy@example.com');
+        $this->createRecording($heavy, duration: 24 * 3600);
 
-        $client->loginUser($this->createUser($em, 'light@example.com'));
+        $client->loginUser($this->createUser('light@example.com'));
         $client->request('POST', '/api/recordings', ['duration' => '600'], ['audio' => $this->uploadedAudio()]);
 
         $this->assertResponseStatusCodeSame(201);
@@ -218,12 +193,11 @@ class RecordingControllerTest extends DatabaseTestCase
     public function testStatusEndpoint(): void
     {
         $client = static::createClient();
-        $em = static::getContainer()->get(EntityManagerInterface::class);
-        $user = $this->createUser($em);
-        $recording = $this->createRecording($em, $user);
+        $user = $this->createUser();
+        $recording = $this->createRecording($user);
 
         $client->loginUser($user);
-        $client->request('GET', '/api/recordings/' . $recording->getId() . '/status');
+        $client->request('GET', '/api/recordings/' . $recording->id . '/status');
 
         $this->assertResponseIsSuccessful();
         $data = json_decode($client->getResponse()->getContent(), true);
@@ -238,12 +212,11 @@ class RecordingControllerTest extends DatabaseTestCase
     public function testDeleteIsConfirmedByADialog(): void
     {
         $client = static::createClient();
-        $em = static::getContainer()->get(EntityManagerInterface::class);
-        $user = $this->createUser($em);
-        $recording = $this->createRecording($em, $user);
+        $user = $this->createUser();
+        $recording = $this->createRecording($user);
 
         $client->loginUser($user);
-        $crawler = $client->request('GET', '/recordings/' . $recording->getId());
+        $crawler = $client->request('GET', '/recordings/' . $recording->id);
 
         $this->assertResponseIsSuccessful();
         $insideDialog = $crawler->filter('dialog form[action*="delete"]')->count();
@@ -260,12 +233,11 @@ class RecordingControllerTest extends DatabaseTestCase
     public function testAudioDependentFieldsAreTaggedForLiveRemoval(): void
     {
         $client = static::createClient();
-        $em = static::getContainer()->get(EntityManagerInterface::class);
-        $user = $this->createUser($em);
-        $recording = $this->createRecording($em, $user, RecordingStatus::Pending);
+        $user = $this->createUser();
+        $recording = $this->createRecording($user, RecordingStatus::Pending);
 
         $client->loginUser($user);
-        $crawler = $client->request('GET', '/recordings/' . $recording->getId());
+        $crawler = $client->request('GET', '/recordings/' . $recording->id);
 
         $this->assertResponseIsSuccessful();
         $tagged = $crawler->filter('[data-recording-status-target="audioOnly"]')
@@ -281,12 +253,11 @@ class RecordingControllerTest extends DatabaseTestCase
     public function testTranscriptExposesACopyButton(): void
     {
         $client = static::createClient();
-        $em = static::getContainer()->get(EntityManagerInterface::class);
-        $user = $this->createUser($em);
-        $recording = $this->createRecording($em, $user, RecordingStatus::Completed);
+        $user = $this->createUser();
+        $recording = $this->createRecording($user, RecordingStatus::Completed);
 
         $client->loginUser($user);
-        $crawler = $client->request('GET', '/recordings/' . $recording->getId());
+        $crawler = $client->request('GET', '/recordings/' . $recording->id);
 
         $this->assertResponseIsSuccessful();
         $card = $crawler->filter('[data-controller~="clipboard"]');
@@ -301,12 +272,10 @@ class RecordingControllerTest extends DatabaseTestCase
     public function testRetryOnFailedRecording(): void
     {
         $client = static::createClient();
-        $em = static::getContainer()->get(EntityManagerInterface::class);
-        $user = $this->createUser($em);
-        $recording = $this->createRecording($em, $user, RecordingStatus::Failed);
-        $recordingId = $recording->getId();
-        $recording->setErrorMessage('API error');
-        $em->flush();
+        $user = $this->createUser();
+        $recording = $this->createRecording($user, RecordingStatus::Failed);
+        $recordingId = $recording->id;
+        $this->fixtures()->db->update('recording', ['error_message' => 'API error'], ['id' => (string) $recording->id]);
 
         $client->loginUser($user);
 
@@ -319,21 +288,18 @@ class RecordingControllerTest extends DatabaseTestCase
 
         $this->assertResponseRedirects();
         // Re-fetch entity from fresh EM since the request resets the container
-        $freshEm = static::getContainer()->get(EntityManagerInterface::class);
-        $recording = $freshEm->find(Recording::class, $recordingId);
-        $this->assertEquals(RecordingStatus::Pending, $recording->getStatus());
+        $recording = $this->fixtures()->recordingById($recordingId);
+        $this->assertEquals(RecordingStatus::Pending, $recording->status);
     }
 
     public function testRetryRejectsNonFailedRecording(): void
     {
         $client = static::createClient();
-        $em = static::getContainer()->get(EntityManagerInterface::class);
-        $user = $this->createUser($em);
+        $user = $this->createUser();
         // Create as Failed so the show page renders the retry form with CSRF token
-        $recording = $this->createRecording($em, $user, RecordingStatus::Failed);
-        $recordingId = $recording->getId();
-        $recording->setErrorMessage('Test error');
-        $em->flush();
+        $recording = $this->createRecording($user, RecordingStatus::Failed);
+        $recordingId = $recording->id;
+        $this->fixtures()->db->update('recording', ['error_message' => 'Test error'], ['id' => (string) $recording->id]);
 
         $client->loginUser($user);
 
@@ -342,31 +308,27 @@ class RecordingControllerTest extends DatabaseTestCase
         $csrfToken = $crawler->filter('form[action*="retry"] input[name="_token"]')->first()->attr('value');
 
         // Now change status to Completed before posting retry
-        $freshEm = static::getContainer()->get(EntityManagerInterface::class);
-        $recording = $freshEm->find(Recording::class, $recordingId);
-        $recording->setStatus(RecordingStatus::Completed);
-        $freshEm->flush();
+        $recording = $this->fixtures()->recordingById($recordingId);
+        $this->fixtures()->db->update('recording', ['status' => 'completed'], ['id' => (string) $recording->id]);
 
         $client->request('POST', '/api/recordings/' . $recordingId . '/retry', [
             '_token' => $csrfToken,
         ]);
 
         $this->assertResponseRedirects();
-        $freshEm2 = static::getContainer()->get(EntityManagerInterface::class);
-        $recording = $freshEm2->find(Recording::class, $recordingId);
-        $this->assertEquals(RecordingStatus::Completed, $recording->getStatus());
+        $recording = $this->fixtures()->recordingById($recordingId);
+        $this->assertEquals(RecordingStatus::Completed, $recording->status);
     }
 
     public function testAccessControlPreventsOtherUsersAccess(): void
     {
         $client = static::createClient();
-        $em = static::getContainer()->get(EntityManagerInterface::class);
-        $owner = $this->createUser($em, 'owner@example.com');
-        $other = $this->createUser($em, 'other@example.com');
-        $recording = $this->createRecording($em, $owner);
+        $owner = $this->createUser('owner@example.com');
+        $other = $this->createUser('other@example.com');
+        $recording = $this->createRecording($owner);
 
         $client->loginUser($other);
-        $client->request('GET', '/recordings/' . $recording->getId());
-        $this->assertResponseStatusCodeSame(403);
+        $client->request('GET', '/recordings/' . $recording->id);
+        $this->assertResponseStatusCodeSame(404);
     }
 }

@@ -62,7 +62,8 @@ export default class extends Controller {
                 audio: { deviceId: { exact: deviceId }, channelCount: 1 }
             })
 
-            this.chunks = []
+            this.uploadRequestId = crypto.randomUUID()
+        this.chunks = []
             this.totalSize = 0
             this.pausedTotalMs = 0
             this.pauseStartedAt = null
@@ -197,6 +198,7 @@ export default class extends Controller {
         try {
             const response = await fetch(this.uploadUrlValue, {
                 method: 'POST',
+                headers: { 'Idempotency-Key': this.uploadRequestId ||= crypto.randomUUID() },
                 body: formData,
                 redirect: 'manual',
             })

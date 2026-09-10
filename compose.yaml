@@ -15,6 +15,7 @@ services:
       start_period: 60s
     volumes:
       - database_data:/var/lib/postgresql/data:rw
+      - ./docker/postgres-test/roles.sql:/docker-entrypoint-initdb.d/01-roles.sql:ro
       # You may use a bind-mounted host directory instead, so that it is harder to accidentally remove the volume and lose all your data!
       # - ./docker/db/data:/var/lib/postgresql/data:rw
 ###< doctrine/doctrine-bundle ###
@@ -59,6 +60,11 @@ services:
       APP_SECRET: ${APP_SECRET:-change-me-in-production}
       RUN_MIGRATIONS: "1"
       DATABASE_URL: "postgresql://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-!ChangeMe!}@database:5432/${POSTGRES_DB:-app}?serverVersion=${POSTGRES_VERSION:-16}&charset=utf8"
+      DATABASE_WEB_URL: "postgresql://bd_web:bd_web_local@database:5432/${POSTGRES_DB:-app}?serverVersion=16&charset=utf8"
+      DATABASE_OIDC_URL: "postgresql://bd_oidc:bd_oidc_local@database:5432/${POSTGRES_DB:-app}?serverVersion=16&charset=utf8"
+      DATABASE_PROVIDER_URL: "postgresql://bd_provider:bd_provider_local@database:5432/${POSTGRES_DB:-app}?serverVersion=16&charset=utf8"
+      DATABASE_WORKER_URL: "postgresql://bd_worker:bd_worker_local@database:5432/${POSTGRES_DB:-app}?serverVersion=16&charset=utf8"
+      DATABASE_PROVISION_URL: "postgresql://bd_provision:bd_provision_local@database:5432/${POSTGRES_DB:-app}?serverVersion=16&charset=utf8"
       MERCURE_URL: "http://mercure/.well-known/mercure"
       MERCURE_PUBLIC_URL: "/.well-known/mercure"
       MERCURE_JWT_SECRET: "!ChangeThisMercureHubJWTSecretKey!"
@@ -101,6 +107,42 @@ services:
       APP_ENV: prod
       APP_SECRET: ${APP_SECRET:-change-me-in-production}
       DATABASE_URL: "postgresql://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-!ChangeMe!}@database:5432/${POSTGRES_DB:-app}?serverVersion=${POSTGRES_VERSION:-16}&charset=utf8"
+      DATABASE_WEB_URL: "postgresql://bd_web:bd_web_local@database:5432/${POSTGRES_DB:-app}?serverVersion=16&charset=utf8"
+      DATABASE_OIDC_URL: "postgresql://bd_oidc:bd_oidc_local@database:5432/${POSTGRES_DB:-app}?serverVersion=16&charset=utf8"
+      DATABASE_PROVIDER_URL: "postgresql://bd_provider:bd_provider_local@database:5432/${POSTGRES_DB:-app}?serverVersion=16&charset=utf8"
+      DATABASE_WORKER_URL: "postgresql://bd_worker:bd_worker_local@database:5432/${POSTGRES_DB:-app}?serverVersion=16&charset=utf8"
+      DATABASE_PROVISION_URL: "postgresql://bd_provision:bd_provision_local@database:5432/${POSTGRES_DB:-app}?serverVersion=16&charset=utf8"
+      MERCURE_URL: "http://mercure/.well-known/mercure"
+      MERCURE_PUBLIC_URL: "/.well-known/mercure"
+      MERCURE_JWT_SECRET: "!ChangeThisMercureHubJWTSecretKey!"
+      TRANSCRIBER: local
+      WHISPER_CLI: whisper-cli
+      WHISPER_MODEL: /models/ggml-base.en.bin
+      FFMPEG_BINARY: ffmpeg
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      SEARCH_PROVIDER: database
+    volumes:
+      - app_var:/app/var
+      - audio_storage:/app/storage/audio
+
+  reconciliation:
+    image: braindump:local
+    depends_on:
+      app:
+        condition: service_healthy
+    # No HTTP server here, so disable the image's inherited healthcheck.
+    healthcheck:
+      test: ["NONE"]
+    command: ["php", "bin/console", "app:reconcile-work"]
+    environment:
+      APP_ENV: prod
+      APP_SECRET: ${APP_SECRET:-change-me-in-production}
+      DATABASE_URL: "postgresql://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-!ChangeMe!}@database:5432/${POSTGRES_DB:-app}?serverVersion=${POSTGRES_VERSION:-16}&charset=utf8"
+      DATABASE_WEB_URL: "postgresql://bd_web:bd_web_local@database:5432/${POSTGRES_DB:-app}?serverVersion=16&charset=utf8"
+      DATABASE_OIDC_URL: "postgresql://bd_oidc:bd_oidc_local@database:5432/${POSTGRES_DB:-app}?serverVersion=16&charset=utf8"
+      DATABASE_PROVIDER_URL: "postgresql://bd_provider:bd_provider_local@database:5432/${POSTGRES_DB:-app}?serverVersion=16&charset=utf8"
+      DATABASE_WORKER_URL: "postgresql://bd_worker:bd_worker_local@database:5432/${POSTGRES_DB:-app}?serverVersion=16&charset=utf8"
+      DATABASE_PROVISION_URL: "postgresql://bd_provision:bd_provision_local@database:5432/${POSTGRES_DB:-app}?serverVersion=16&charset=utf8"
       MERCURE_URL: "http://mercure/.well-known/mercure"
       MERCURE_PUBLIC_URL: "/.well-known/mercure"
       MERCURE_JWT_SECRET: "!ChangeThisMercureHubJWTSecretKey!"

@@ -39,25 +39,27 @@ applications:
         set -e
         curl -fs https://get.symfony.com/cloud/configurator | bash
         symfony-build
-      deploy: symfony-deploy
+      deploy: |
+        set -e
+        symfony-deploy
+        php bin/console app:database:check-access --configure
+        php bin/console app:search:reindex
       post_deploy: |
         set -e
-        if [ "$PLATFORM_ENVIRONMENT_TYPE" != "production" ]; then
-          # Tests run in the test kernel against this branch's real postgres DB (the suite
-          # resets the schema and clears data, so the ephemeral CI branch's DB is wiped —
-          # main is never touched). Two overrides are needed versus a plain `php bin/phpunit`:
-          #  - APP_ENV=test: the platform exports APP_ENV=prod (and composer dump-env bakes
-          #    it into .env.local.php), overriding phpunit.dist.xml's `<server ... force>`.
-          #    Without this the prod kernel boots, framework.test is off, and every
-          #    KernelTestCase errors with "test.service_container" missing.
-          #  - --cache-directory: the image filesystem is read-only, so phpunit's default
-          #    cache writes (.phpunit.cache / .phpunit.result.cache at the project root)
-          #    fail and trip failOnWarning. Point them at the writable mount.
-          APP_ENV=test php bin/phpunit --colors=never --cache-directory=var/cache/phpunit
+        # Only explicitly provisioned, marked disposable databases may run destructive tests.
+        # A non-production branch can contain a copy of user data and is not sufficient.
+        if php bin/console app:database:prepare-ci --quiet; then
+          BRAINDUMP_TEST_DATABASE=1 APP_ENV=test php bin/phpunit --colors=never --cache-directory=var/cache/phpunit
+          echo BRAINDUMP_TESTS_PASSED
         fi
 
     relationships:
       database: 'db:postgresql'
+      database_web: 'db:bd_web'
+      database_oidc: 'db:bd_oidc'
+      database_provider: 'db:bd_provider'
+      database_worker: 'db:bd_worker'
+      database_provision: 'db:bd_provision'
       mercure: 'mercure:mercure'
       vault_kms: 'vault_kms:api-keys'
 
@@ -94,6 +96,15 @@ applications:
         memory_limit: 256M
 
     workers:
+      reconciliation:
+        commands:
+          start: php bin/console app:reconcile-work
+        mounts:
+          '/var': { source: storage, source_path: var }
+          '/storage/audio':
+            source: service
+            service: audio-storage
+            source_path: audio
       transcription:
         commands:
           start: php bin/console messenger:consume async --time-limit=3600 --memory-limit=256M
@@ -141,6 +152,11 @@ tasks:
     # only orchestrates the Symfony Cloud API, but the Symfony kernel needs them to boot in prod.
     relationships:
       database: 'db:postgresql'
+      database_web: 'db:bd_web'
+      database_oidc: 'db:bd_oidc'
+      database_provider: 'db:bd_provider'
+      database_worker: 'db:bd_worker'
+      database_provision: 'db:bd_provision'
 
     # Symfony needs a writable /var (cache + logs) at runtime — the image filesystem is
     # read-only. CI orchestration keeps nothing between runs, so an ephemeral tmp mount
@@ -171,6 +187,30 @@ tasks:
 services:
   db:
     type: postgresql:16
+    configuration:
+      extensions:
+        - pgcrypto
+      databases:
+        - main
+      endpoints:
+        postgresql:
+          default_database: main
+          privileges: { main: admin }
+        bd_web:
+          default_database: main
+          privileges: { main: ro }
+        bd_oidc:
+          default_database: main
+          privileges: { main: ro }
+        bd_provider:
+          default_database: main
+          privileges: { main: ro }
+        bd_worker:
+          default_database: main
+          privileges: { main: rw }
+        bd_provision:
+          default_database: main
+          privileges: { main: ro }
 
   mercure:
     type: mercure:0

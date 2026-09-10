@@ -2,7 +2,8 @@
 
 namespace App\Service\AiChatClient;
 
-use App\Entity\User;
+use App\Model\User;
+use App\Database\AuthSessions;
 use App\Service\ApiKeyEncryptorInterface;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
 
@@ -25,6 +26,7 @@ final class AiChatClientFactory
     public function __construct(
         private HttpClientInterface $httpClient,
         private ApiKeyEncryptorInterface $encryptor,
+        private AuthSessions $sessions,
     ) {}
 
     /**
@@ -32,13 +34,14 @@ final class AiChatClientFactory
      */
     public function forUser(User $user): array
     {
-        $encrypted = $user->getEncryptedAiApiKey();
+        $credentials = $this->sessions->credentials();
+        $encrypted = $credentials['ciphertext'];
         if ($encrypted === null) {
             throw new \RuntimeException('User has no AI provider API key configured.');
         }
 
         $apiKey = $this->encryptor->decrypt($encrypted);
-        $provider = $user->getAiProvider() ?? 'anthropic';
+        $provider = $credentials['provider'] ?? 'anthropic';
 
         if ($provider === 'anthropic') {
             return [new AnthropicChatClient($this->httpClient), $apiKey];

@@ -2,56 +2,19 @@
 
 namespace App\Search;
 
-use App\Entity\Recording;
-use App\Entity\User;
-use Doctrine\DBAL\Connection;
-use Doctrine\ORM\EntityManagerInterface;
+use App\Database\RecordingCommands;
+use App\Model\Recording;
+use App\Model\User;
 
-class PostgresSearchProvider implements SearchProviderInterface
+final class PostgresSearchProvider implements SearchProviderInterface
 {
-    public function __construct(
-        private EntityManagerInterface $em,
-    ) {}
+    public function __construct(private RecordingCommands $recordings) {}
 
     public function search(string $query, User $user): array
     {
-        $conn = $this->em->getConnection();
-
-        $sql = '
-            SELECT r.id
-            FROM recording r
-            WHERE r.search_vector @@ plainto_tsquery(\'english\', :query)
-              AND r.owner_id = :userId
-            ORDER BY ts_rank(r.search_vector, plainto_tsquery(\'english\', :query)) DESC
-        ';
-
-        $rows = $conn->fetchAllAssociative($sql, [
-            'query' => $query,
-            'userId' => $user->getId()->toRfc4122(),
-        ]);
-
-        if (empty($rows)) {
-            return [];
-        }
-
-        $ids = array_column($rows, 'id');
-
-        return $this->em->createQueryBuilder()
-            ->select('r')
-            ->from(Recording::class, 'r')
-            ->where('r.id IN (:ids)')
-            ->setParameter('ids', $ids)
-            ->getQuery()
-            ->getResult();
+        return $this->recordings->listing(1, $query)->items;
     }
 
-    public function index(Recording $recording): void
-    {
-        // No-op: PostgreSQL trigger handles indexing automatically
-    }
-
-    public function remove(Recording $recording): void
-    {
-        // No-op: cascade delete handles removal
-    }
+    public function index(Recording $recording): void {}
+    public function remove(string $id): void {}
 }

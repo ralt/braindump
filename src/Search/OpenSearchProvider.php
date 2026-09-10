@@ -2,16 +2,18 @@
 
 namespace App\Search;
 
-use App\Entity\Recording;
-use App\Entity\User;
-use Doctrine\ORM\EntityManagerInterface;
+use App\Model\Recording;
+use App\Model\User;
+use App\Database\RecordingCommands;
+use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
+use Elastic\Elasticsearch\Exception\ClientResponseException;
 use Elastic\Elasticsearch\Client;
 
 class OpenSearchProvider implements SearchProviderInterface
 {
     public function __construct(
         private Client $client,
-        private EntityManagerInterface $em,
+        private RecordingCommands $recordings,
         private string $indexName,
     ) {}
 
@@ -31,8 +33,7 @@ class OpenSearchProvider implements SearchProviderInterface
                         'filter' => [
                             'bool' => [
                                 'should' => [
-                                    ['term' => ['owner_id' => $user->getId()->toRfc4122()]],
-                                    ['term' => ['shared_with_ids' => $user->getId()->toRfc4122()]],
+                                    ['term' => ['owner_id' => $user->id->toRfc4122()]],
                                 ],
                                 'minimum_should_match' => 1,
                             ],
@@ -49,47 +50,38 @@ class OpenSearchProvider implements SearchProviderInterface
             return [];
         }
 
-        $ids = array_map(fn ($hit) => $hit['_id'], $hits);
-
-        return $this->em->createQueryBuilder()
-            ->select('r')
-            ->from(Recording::class, 'r')
-            ->where('r.id IN (:ids)')
-            ->setParameter('ids', $ids)
-            ->getQuery()
-            ->getResult();
+        $recordings = [];
+        foreach ($hits as $hit) {
+            try { $recordings[] = $this->recordings->get($hit['_id']); }
+            catch (NotFoundHttpException) { /* A stale search hit cannot bypass current DB ownership. */ }
+        }
+        return $recordings;
     }
 
     public function index(Recording $recording): void
     {
-        $sharedWithIds = [];
-        foreach ($recording->getShares() as $share) {
-            $sharedWithIds[] = $share->getSharedWith()->getId()->toRfc4122();
-        }
-
         $this->client->index([
             'index' => $this->indexName,
-            'id' => $recording->getId()->toRfc4122(),
+            'id' => $recording->id->toRfc4122(),
             'body' => [
-                'title' => $recording->getTitle(),
-                'transcription' => $recording->getTranscription(),
-                'owner_id' => $recording->getOwner()->getId()->toRfc4122(),
-                'shared_with_ids' => $sharedWithIds,
-                'status' => $recording->getStatus()->value,
-                'created_at' => $recording->getCreatedAt()->format('c'),
+                'title' => $recording->title,
+                'transcription' => $recording->transcription,
+                'owner_id' => $recording->ownerId->toRfc4122(),
+                'status' => $recording->status->value,
+                'created_at' => $recording->createdAt->format('c'),
             ],
         ]);
     }
 
-    public function remove(Recording $recording): void
+    public function remove(string $id): void
     {
         try {
             $this->client->delete([
                 'index' => $this->indexName,
-                'id' => $recording->getId()->toRfc4122(),
+                'id' => $id,
             ]);
-        } catch (\Throwable) {
-            // Ignore if document doesn't exist
+        } catch (ClientResponseException $e) {
+            if ($e->getResponse()->getStatusCode() !== 404) { throw $e; }
         }
     }
 }

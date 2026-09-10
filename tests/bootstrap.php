@@ -12,14 +12,15 @@ if ($_SERVER['APP_DEBUG']) {
     umask(0000);
 }
 
-// Build the test schema from entity metadata ONLY on SQLite (local dev), where no
-// migrations run. On a real database (PostgreSQL — e.g. a deployed CI branch) the schema
-// is owned by migrations and per-test isolation is handled by DatabaseTestCase::setUp()'s
-// DELETEs. We must NOT drop it there: a --full-database drop also wipes
-// doctrine_migration_versions, after which the next deploy's `migrate` re-runs every
-// migration and fails ("relation already exists").
-$databaseUrl = $_SERVER['DATABASE_URL'] ?? $_ENV['DATABASE_URL'] ?? (getenv('DATABASE_URL') ?: '');
-if (str_starts_with((string) $databaseUrl, 'sqlite')) {
-    passthru('php bin/console doctrine:schema:drop --full-database --force --env=test --quiet 2>/dev/null');
-    passthru('php bin/console doctrine:schema:create --env=test --quiet');
+// Never let a test kernel inherit application credentials, including on cloud branches.
+if (($_SERVER['BRAINDUMP_TEST_DATABASE'] ?? getenv('BRAINDUMP_TEST_DATABASE')) !== '1') {
+    throw new RuntimeException('Use bin/db-dev phpunit, or explicitly provision a marked disposable test database.');
 }
+$databaseUrl = $_SERVER['DATABASE_URL'] ?? $_ENV['DATABASE_URL'] ?? getenv('DATABASE_URL');
+$params = (new Doctrine\DBAL\Tools\DsnParser(['postgresql' => 'pdo_pgsql']))->parse($databaseUrl);
+$testConnection = Doctrine\DBAL\DriverManager::getConnection($params);
+if (!$testConnection->getDatabasePlatform() instanceof Doctrine\DBAL\Platforms\PostgreSQLPlatform
+    || $testConnection->fetchOne('SELECT purpose FROM test_guard.identity') !== 'braindump-disposable-tests') {
+    throw new RuntimeException('Refusing tests against an unmarked PostgreSQL database.');
+}
+$testConnection->close();

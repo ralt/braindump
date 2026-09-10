@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+"""Physical PHP lines versus HEAD, including new implementation files but excluding unrelated scratch files."""
+import json
+from pathlib import Path
+import subprocess
+
+ROOT = Path(__file__).resolve().parent.parent
+GROUPS = {'src': 'Application', 'tests': 'Tests', 'migrations': 'Migrations', 'benchmarks': 'Benchmark'}
+totals = {name: dict(added=0, deleted=0, before=0, after=0) for name in GROUPS.values()}
+
+def git(*args):
+    return subprocess.check_output(['git', *args], cwd=ROOT)
+
+def group(path):
+    return GROUPS.get(path.split('/')[0]) if path.endswith('.php') else None
+
+for path in git('ls-tree', '-r', '--name-only', 'HEAD').decode().splitlines():
+    if name := group(path):
+        totals[name]['before'] += len(git('show', 'HEAD:'+path).splitlines())
+for directory, name in GROUPS.items():
+    for path in (ROOT / directory).rglob('*.php'):
+        totals[name]['after'] += len(path.read_bytes().splitlines())
+for line in git('diff', 'HEAD', '--numstat', '--', '*.php').decode().splitlines():
+    added, deleted, path = line.split('\t')
+    if name := group(path):
+        totals[name]['added'] += int(added)
+        totals[name]['deleted'] += int(deleted)
+for path in git('ls-files', '--others', '--exclude-standard').decode().splitlines():
+    if name := group(path):
+        totals[name]['added'] += len((ROOT / path).read_bytes().splitlines())
+for values in totals.values():
+    values['net'] = values['added'] - values['deleted']
+    if values['after'] - values['before'] != values['net']:
+        raise RuntimeError('Line totals disagree with Git diff; inspect concurrent edits or ignored PHP files.')
+print(json.dumps(totals, indent=2))

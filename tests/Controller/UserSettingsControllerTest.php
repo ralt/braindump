@@ -2,8 +2,7 @@
 
 namespace App\Tests\Controller;
 
-use App\Entity\User;
-use Doctrine\ORM\EntityManagerInterface;
+use App\Model\User;
 use App\Tests\DatabaseTestCase;
 
 class UserSettingsControllerTest extends DatabaseTestCase
@@ -11,16 +10,8 @@ class UserSettingsControllerTest extends DatabaseTestCase
     public function testSettingsPageRendersForAuthenticatedUser(): void
     {
         $client = static::createClient();
-        $em = static::getContainer()->get(EntityManagerInterface::class);
 
-        $user = new User();
-        $user->setEmail('settings@example.com');
-        $user->setDisplayName('Settings User');
-        $user->setPassword(
-            static::getContainer()->get('security.user_password_hasher')->hashPassword($user, 'password')
-        );
-        $em->persist($user);
-        $em->flush();
+        $user = $this->fixtures()->user(email: 'settings@example.com', name: 'Settings User');
 
         $client->loginUser($user);
         $client->request('GET', '/settings');
@@ -30,16 +21,8 @@ class UserSettingsControllerTest extends DatabaseTestCase
     public function testUserCanRenameDisplayName(): void
     {
         $client = static::createClient();
-        $em = static::getContainer()->get(EntityManagerInterface::class);
 
-        $user = new User();
-        $user->setEmail('rename@example.com');
-        $user->setDisplayName('Old Name');
-        $user->setPassword(
-            static::getContainer()->get('security.user_password_hasher')->hashPassword($user, 'password')
-        );
-        $em->persist($user);
-        $em->flush();
+        $user = $this->fixtures()->user(email: 'rename@example.com', name: 'Old Name');
 
         $client->loginUser($user);
         $crawler = $client->request('GET', '/settings');
@@ -50,24 +33,15 @@ class UserSettingsControllerTest extends DatabaseTestCase
         ]);
         $this->assertResponseRedirects('/settings');
 
-        $em->clear();
-        $updated = $em->getRepository(User::class)->find($user->getId());
-        $this->assertSame('New Name', $updated->getDisplayName());
+        $updated = $this->fixtures()->userById($user->id);
+        $this->assertSame('New Name', $updated->displayName);
     }
 
     public function testEmptyDisplayNameIsRejected(): void
     {
         $client = static::createClient();
-        $em = static::getContainer()->get(EntityManagerInterface::class);
 
-        $user = new User();
-        $user->setEmail('rename-empty@example.com');
-        $user->setDisplayName('Keep Me');
-        $user->setPassword(
-            static::getContainer()->get('security.user_password_hasher')->hashPassword($user, 'password')
-        );
-        $em->persist($user);
-        $em->flush();
+        $user = $this->fixtures()->user(email: 'rename-empty@example.com', name: 'Keep Me');
 
         $client->loginUser($user);
         $crawler = $client->request('GET', '/settings');
@@ -78,25 +52,15 @@ class UserSettingsControllerTest extends DatabaseTestCase
         ]);
         $this->assertResponseRedirects('/settings');
 
-        $em->clear();
-        $updated = $em->getRepository(User::class)->find($user->getId());
-        $this->assertSame('Keep Me', $updated->getDisplayName());
+        $updated = $this->fixtures()->userById($user->id);
+        $this->assertSame('Keep Me', $updated->displayName);
     }
 
     public function testRenamingDoesNotClearApiKey(): void
     {
         $client = static::createClient();
-        $em = static::getContainer()->get(EntityManagerInterface::class);
 
-        $user = new User();
-        $user->setEmail('rename-key@example.com');
-        $user->setDisplayName('Key Owner');
-        $user->setEncryptedAiApiKey('encrypted-key');
-        $user->setPassword(
-            static::getContainer()->get('security.user_password_hasher')->hashPassword($user, 'password')
-        );
-        $em->persist($user);
-        $em->flush();
+        $user = $this->fixtures()->user(email: 'rename-key@example.com', name: 'Key Owner', ciphertext: 'encrypted-key');
 
         $client->loginUser($user);
         $crawler = $client->request('GET', '/settings');
@@ -106,10 +70,9 @@ class UserSettingsControllerTest extends DatabaseTestCase
             'display_name' => 'Renamed',
         ]);
 
-        $em->clear();
-        $updated = $em->getRepository(User::class)->find($user->getId());
-        $this->assertSame('Renamed', $updated->getDisplayName());
-        $this->assertSame('encrypted-key', $updated->getEncryptedAiApiKey());
+        $updated = $this->fixtures()->userById($user->id);
+        $this->assertSame('Renamed', $updated->displayName);
+        $this->assertSame('encrypted-key', $this->fixtures()->db->fetchOne('SELECT encrypted_ai_api_key FROM public."user" WHERE id=?', [(string) $user->id]));
     }
 
     public function testSettingsRequiresAuth(): void

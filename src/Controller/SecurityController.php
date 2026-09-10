@@ -3,6 +3,8 @@
 namespace App\Controller;
 
 use Drenso\OidcBundle\OidcClientInterface;
+use App\Database\AuthSessions;
+use Symfony\Component\HttpFoundation\Request;
 use Symfony\Bundle\FrameworkBundle\Controller\AbstractController;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\Routing\Attribute\Route;
@@ -35,8 +37,15 @@ class SecurityController extends AbstractController
     }
 
     #[Route('/logout', name: 'app_logout')]
-    public function logout(): void
+    public function logout(Request $request, AuthSessions $sessions): Response
     {
-        throw new \LogicException('This method can be blank - it will be intercepted by the logout key on your firewall.');
+        if (!$this->isCsrfTokenValid('logout', $request->query->getString('_token'))) {
+            throw $this->createAccessDeniedException('Invalid CSRF token.');
+        }
+        $sessions->revoke($sessions->token());
+        $request->getSession()->invalidate();
+        $response = $this->redirectToRoute('app_login');
+        $response->headers->clearCookie(AuthSessions::COOKIE);
+        return $response;
     }
 }

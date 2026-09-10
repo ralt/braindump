@@ -2,12 +2,12 @@
 
 namespace App\MessageHandler;
 
-use App\Entity\Recording;
+use App\Model\Recording;
 use App\Enum\RecordingStatus;
 use App\Message\TranscribeRecordingMessage;
 use App\Search\SearchProviderInterface;
 use App\Transcription\TranscriberInterface;
-use Doctrine\ORM\EntityManagerInterface;
+use App\Database\Connections;
 use Psr\Log\LoggerInterface;
 use Symfony\AI\Platform\Message\Content\Text;
 use Symfony\AI\Platform\Message\MessageBag;
@@ -22,91 +22,49 @@ use Symfony\Component\Messenger\Attribute\AsMessageHandler;
 final class TranscribeRecordingHandler
 {
     public function __construct(
-        private EntityManagerInterface $em,
+        private Connections $connections,
         private TranscriberInterface $transcriber,
         private PlatformInterface $platform,
         private HubInterface $hub,
-        private SearchProviderInterface $searchProvider,
         private LoggerInterface $logger,
         private string $audioStoragePath,
     ) {}
 
     public function __invoke(TranscribeRecordingMessage $message): void
     {
-        $recording = $this->em->find(Recording::class, $message->recordingId);
-        if ($recording === null) {
-            return;
+        if (!function_exists('pcntl_alarm')) {
+            throw new \RuntimeException('The transcription worker requires pcntl for bounded execution.');
         }
-
-        $recording->setStatus(RecordingStatus::Transcribing);
-        $this->em->flush();
-        $this->publishStatus($recording);
-
+        $db = $this->connections->get('worker');
+        $id = (string) $message->recordingId;
+        $claim = $db->fetchAssociative('SELECT * FROM braindump.claim_recording(?)', [$id]);
+        if (!$claim) { return; }
+        $read = fn () => Recording::fromDatabase($db->fetchAssociative('SELECT * FROM braindump.worker_get_recording(?)', [$id]));
+        $this->publishStatus($read());
+        $previousHandler = pcntl_signal_get_handler(SIGALRM);
+        $previousAsync = pcntl_async_signals(true);
+        pcntl_signal(SIGALRM, static function (): void { throw new \RuntimeException('Transcription processing deadline exceeded.'); });
+        pcntl_alarm(2280); // 38 minutes; the database claim lasts 40 minutes.
         try {
-            $audioPath = $this->audioStoragePath . '/' . $recording->getAudioFilePath();
-
-            $text = $this->transcriber->transcribe($audioPath);
-
-            $recording->setTranscription($text);
-            $recording->setStatus(RecordingStatus::Completed);
-
-            if ($recording->getTitle() === '' && $text !== '') {
-                // Prefer an LLM-generated title; fall back to a heuristic so recordings are
-                // still titled when no LLM is configured (the zero-key default).
-                $title = $this->generateTitle($text);
-                if ($title === '') {
-                    $title = $this->fallbackTitle($text);
+            try {
+                $text = $this->transcriber->transcribe($this->audioStoragePath.'/'.$claim['audio_file_path']);
+                $title = '';
+                if ($claim['title'] === '' && trim($text) !== '') {
+                    $title = $this->generateTitle($text) ?: $this->fallbackTitle($text);
                 }
-                $recording->setTitle($title);
+            } catch (\Throwable $e) {
+                $db->executeQuery('SELECT braindump.fail_recording(?, ?, ?)', [$id, $claim['attempt_token'], $e->getMessage()]);
+                $this->logger->error('Transcription failed', ['recording' => $id, 'error' => $e->getMessage()]);
+                return;
             }
-        } catch (\Throwable $e) {
-            $recording->setStatus(RecordingStatus::Failed);
-            $recording->setErrorMessage($e->getMessage());
-            // Surface it in the worker log too — otherwise a broken transcriber (e.g. a
-            // missing whisper-cli binary) is only visible on the recording itself.
-            $this->logger->error('Transcription failed', [
-                'recording' => (string) $message->recordingId,
-                'error' => $e->getMessage(),
-            ]);
-        }
-
-        $this->em->flush();
-        $this->searchProvider->index($recording);
-        $this->publishStatus($recording);
-
-        $this->discardAudioIfTranscribed($recording);
-    }
-
-    /**
-     * The transcript is the artifact worth keeping; the audio is an input we're done with.
-     * Audio for a failed recording is kept indefinitely so the retry button has something to
-     * work with and the file can still be downloaded — losing ten minutes of talking to a
-     * transient API error is the one outcome worth spending disk on. An empty transcript
-     * counts as "not transcribed" for the same reason: it's a success status hiding a
-     * failure, and the recovery path needs the audio.
-     */
-    private function discardAudioIfTranscribed(Recording $recording): void
-    {
-        if ($recording->getStatus() !== RecordingStatus::Completed) {
-            return;
-        }
-
-        if (trim($recording->getTranscription() ?? '') === '') {
-            return;
-        }
-
-        $audioPath = $this->audioStoragePath . '/' . $recording->getAudioFilePath();
-        if (!is_file($audioPath)) {
-            return;
-        }
-
-        if (!@unlink($audioPath)) {
-            // Not worth failing the job over — the transcript is already saved and the only
-            // cost is a stale file. Log it so the leak is visible if it becomes a pattern.
-            $this->logger->warning('Could not delete transcribed audio', [
-                'recording' => (string) $recording->getId(),
-                'path' => $audioPath,
-            ]);
+            // Database failures remain failures for Messenger/reconciliation. Do not translate
+            // an uncertain successful commit into a transcription failure.
+            $applied = $db->fetchOne('SELECT braindump.complete_recording(?, ?, ?, ?)', [$id, $claim['attempt_token'], $text, $title]);
+            if ($applied) { $this->publishStatus($read()); }
+        } finally {
+            pcntl_alarm(0);
+            pcntl_signal(SIGALRM, $previousHandler);
+            pcntl_async_signals($previousAsync);
         }
     }
 
@@ -114,11 +72,11 @@ final class TranscribeRecordingHandler
     {
         try {
             $this->hub->publish(new Update(
-                'recording/' . $recording->getId(),
+                'recording/' . $recording->id,
                 json_encode([
-                    'status' => $recording->getStatus()->value,
-                    'transcription' => $recording->getTranscription(),
-                    'title' => $recording->getTitle(),
+                    'status' => $recording->status->value,
+                    'transcription' => $recording->transcription,
+                    'title' => $recording->title,
                 ]),
             ));
         } catch (\Throwable) {

@@ -213,11 +213,14 @@ export default class extends Controller {
 
     async postMessage(content) {
         this.setSending(true)
+        if (!this.pendingRequest || this.pendingRequest.content !== content) {
+            this.pendingRequest = { content, requestId: crypto.randomUUID() }
+        }
         try {
             const response = await fetch(this.messagesUrlValue, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ content }),
+                body: JSON.stringify(this.pendingRequest),
                 redirect: 'manual',
             })
 
@@ -239,7 +242,11 @@ export default class extends Controller {
                 this.appendError(errorText)
                 this.setSending(false)
             }
-            // Otherwise we wait for Mercure 'done' / 'error' to flip the flag.
+            if (response.ok) {
+                this.pendingRequest = null
+                // The request completed even if the Mercure completion notification was missed.
+                this.setSending(false)
+            }
         } catch (err) {
             this.appendError('Network error: ' + err.message)
             this.setSending(false)

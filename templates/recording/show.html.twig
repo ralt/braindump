@@ -20,7 +20,6 @@
                    {{ stimulus_target('recording-status', 'audioOnly') }}>Download audio</a>
             {% endif %}
 
-            {% if is_granted('RECORDING_DELETE', recording) %}
                 {% embed '_confirm_dialog.html.twig' with {
                     trigger: 'Delete',
                     title: 'Delete this recording?',
@@ -33,13 +32,12 @@
                         </form>
                     {% endblock %}
                 {% endembed %}
-            {% endif %}
         </div>
     </div>
 
     <div class="card">
         <div class="flex gap-1 flex-wrap meta-info">
-            <span>{{ recording.owner.displayName }}</span>
+            <span>{{ app.user.displayName }}</span>
             <span class="gap-separator">|</span>
             <span>{{ recording.createdAt|date('Y-m-d H:i') }}</span>
             {% if recording.durationLabel %}
