@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Disposable PostgreSQL development loop; never consumes the application's DATABASE_URL."""
+import argparse
+import hashlib
+import tempfile
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parent.parent
+os.chdir(ROOT)
+COMPOSE = ['docker', 'compose', '-p', 'braindump-db-dev', '-f', 'compose.database-test.yaml']
+DB = 'braindump_test'
+USER = 'braindump_test'
+
+def run(args, **kwargs):
+    return subprocess.run(args, check=True, text=True, **kwargs)
+
+def sql(query, db=DB):
+    return run(COMPOSE + ['exec', '-T', 'database-test', 'psql', '-XAtq', '-v', 'ON_ERROR_STOP=1', '-U', USER, '-d', db], input=query, capture_output=True).stdout.strip()
+
+def guard(db=DB):
+    if sql("SELECT purpose FROM test_guard.identity", db) != 'braindump-disposable-tests':
+        raise RuntimeError('Refusing an unmarked database')
+
+def environment(db=DB):
+    return dict(os.environ, **{f'DATABASE_{role.upper()}_URL': f'postgresql://bd_{role}:bd_{role}_local@127.0.0.1:55432/{db}?serverVersion=16&charset=utf8' for role in ['web', 'oidc', 'provider', 'worker', 'provision']}, APP_ENV='test', DATABASE_URL=f'postgresql://{USER}:disposable-test-only@127.0.0.1:55432/{db}?serverVersion=16&charset=utf8', BRAINDUMP_TEST_DATABASE='1')
+
+def migrate(db=DB):
+    guard(db)
+    run(['php', 'bin/console', 'doctrine:migrations:migrate', '--no-interaction'], env=environment(db))
+
+def manifest():
+    entries = json.loads((ROOT / 'database/manifest.json').read_text())
+    listed = set()
+    signatures = set()
+    for entry in entries:
+        path = ROOT / 'database' / entry['file']
+        if not path.is_relative_to(ROOT / 'database') or '..' in Path(entry['file']).parts:
+            raise RuntimeError('Invalid manifest path')
+        if entry['file'] in listed or entry['signature'] in signatures:
+            raise RuntimeError('Duplicate manifest entry')
+        listed.add(entry['file'])
+        signatures.add(entry['signature'])
+        if len(re.findall(r'CREATE\s+OR\s+REPLACE\s+FUNCTION', path.read_text(), re.I)) != 1:
+            raise RuntimeError(f'Expected one complete function: {path}')
+    actual = {str(p.relative_to(ROOT / 'database')) for folder in ['routines', 'triggers'] for p in (ROOT / 'database' / folder).rglob('*.sql')}
+    if actual != listed:
+        raise RuntimeError(f'Manifest differs from SQL files: {actual ^ listed}')
+    configure = ROOT / 'database/routines/work/configure_runtime_grants.sql'
+    expected = set()
+    for entry in entries:
+        path = ROOT / 'database' / entry['file']
+        if path != configure:
+            expected.update(re.findall(r'GRANT EXECUTE ON FUNCTION [^;]+;', path.read_text()))
+    installed = set(re.findall(r'GRANT EXECUTE ON FUNCTION [^;]+;', configure.read_text()))
+    if expected != installed:
+        raise RuntimeError('Deployment grants differ from routine contracts; update configure_runtime_grants.sql')
+    return entries
+
+def literal(value):
+    return "'" + value.replace("'", "''") + "'"
+
+def apply(selector='', db=DB):
+    guard(db)
+    entries = manifest()
+    if selector and not any(selector in e['file'] for e in entries):
+        raise RuntimeError(f'No routine matches {selector}')
+    # Load the complete dependency-ordered manifest atomically; cheap and unambiguous.
+    sql('BEGIN;\n' + '\n'.join((ROOT / 'database' / e['file']).read_text() for e in entries) + '\nCOMMIT;', db)
+
+def check(db=DB):
+    guard(db)
+    queries = []
+    for e in manifest():
+        relation = literal(e['relation']) + '::regclass' if e.get('relation') else '0::oid'
+        queries.append(f"SELECT {literal(e['file'])} || ': ' || problem FROM public.plpgsql_check_function({literal(e['signature'])}::regprocedure, {relation}) AS p(problem)")
+    findings = sql(' UNION ALL '.join(queries), db)
+    if findings:
+        raise RuntimeError(findings)
+    print('Manifest and PL/pgSQL checks passed.')
+
+def test(selector=''):
+    guard()
+    files = sorted(p for p in (ROOT / 'tests/database').rglob('*.sql') if selector in str(p.relative_to(ROOT / 'tests/database')))
+    if not files:
+        raise RuntimeError(f'No tests match {selector}')
+    run(COMPOSE + ['exec', '-T', 'database-test', 'pg_prove', '-U', USER, '-d', DB] + ['/workspace/' + str(p.relative_to(ROOT)) for p in files])
+
+def definitions(db):
+    return sql('SELECT jsonb_agg(x ORDER BY signature) FROM (' + ' UNION ALL '.join(
+        f"SELECT {literal(e['signature'])} AS signature, pg_get_functiondef(p.oid) AS definition, p.proacl::text AS grants, pg_get_userbyid(p.proowner) AS owner FROM pg_proc p WHERE p.oid = {literal(e['signature'])}::regprocedure"
+        for e in manifest()) + ') x;', db)
+
+def verify_release():
+    guard()
+    name = 'braindump_replay_' + str(os.getpid())
+    sql(f'CREATE DATABASE {name}')
+    try:
+        sql((ROOT / 'docker/postgres-test/init.sql').read_text(), name)
+        migrate(name)
+        before = definitions(name)
+        apply(db=name)
+        after = definitions(name)
+        if before != after:
+            raise RuntimeError('Released definitions, signatures, owners or grants differ from editable sources; freeze the changes.')
+        check(name)
+        print('Fresh migration replay matches editable sources.')
+        restored = name + '_restored'
+        sql(f'CREATE DATABASE {restored}')
+        try:
+            # Server tools restore the database without application code or ORM metadata.
+            dump = run(COMPOSE + ['exec', '-T', 'database-test', 'pg_dump', '-U', USER, '-d', name], capture_output=True).stdout
+            sql(dump, restored)
+            guard(restored)
+            if definitions(restored) != before:
+                raise RuntimeError('Dump/restore changed API definitions or grants')
+            sql("BEGIN; SELECT braindump.provision_user('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','restore@example.test','restore-password','Restored',false); SET LOCAL ROLE bd_web; SELECT auth_token FROM braindump.authenticate_password('restore@example.test','restore-password'); ROLLBACK;", restored)
+            print('Dump/restore preserves the API; restored SQL-only authentication passed.')
+        finally:
+            sql(f'DROP DATABASE {restored}')
+    finally:
+        sql(f'DROP DATABASE {name}')
+
+def freeze(version):
+    if not re.fullmatch(r'\d{14}', version):
+        raise RuntimeError('Supply a 14-digit migration version')
+    manifest()
+    destination = ROOT / 'migrations/sql' / version / 'up'
+    migration = ROOT / 'migrations' / f'Version{version}.php'
+    if destination.exists() or migration.exists():
+        raise RuntimeError('Snapshots are immutable; choose a new version')
+    released_path = ROOT / 'database/released.json'
+    released = json.loads(released_path.read_text()) if released_path.exists() else {}
+    hashes = {e['file']: hashlib.sha256((ROOT / 'database' / e['file']).read_bytes()).hexdigest() for e in manifest()}
+    changed = [e for e in manifest() if hashes[e['file']] != released.get(e['file'])]
+    if not changed:
+        raise RuntimeError('No routine changes to freeze')
+    destination.mkdir(parents=True)
+    for index, entry in enumerate(changed):
+        (destination / f'{index:03d}_{Path(entry["file"]).name}').write_text((ROOT / 'database' / entry['file']).read_text())
+    migration.write_text('''<?php
+
+declare(strict_types=1);
+
+namespace DoctrineMigrations;
+
+use Doctrine\\DBAL\\Schema\\Schema;
+use Doctrine\\Migrations\\AbstractMigration;
+
+final class VersionVERSION extends AbstractMigration
+{
+    public function getDescription(): string
+    {
+        return 'Install frozen PL/pgSQL definitions VERSION';
+    }
+
+    public function up(Schema $schema): void
+    {
+        foreach (glob(__DIR__.'/sql/VERSION/up/*.sql') as $file) {
+            $this->addSql('DO $install$ BEGIN '.file_get_contents($file).' END $install$;');
+        }
+    }
+
+    public function down(Schema $schema): void
+    {
+        $this->throwIrreversibleMigrationException('Restore prior definitions with a forward migration.');
+    }
+}
+'''.replace('VERSION', version))
+    released_path.write_text(json.dumps(hashes, indent=2) + '\n')
+    print(f'Created {migration.relative_to(ROOT)} with {len(changed)} changed routines; review before release.')
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('command', choices=['up', 'apply', 'check', 'test', 'watch', 'shell', 'freeze', 'verify-release', 'phpunit', 'ci', 'down'])
+parser.add_argument('selector', nargs='?', default='')
+args, extra = parser.parse_known_args()
+try:
+    match args.command:
+        case 'up':
+            run(COMPOSE + ['up', '-d', '--build', '--wait'])
+            migrate()
+        case 'apply': apply(args.selector)
+        case 'check': check()
+        case 'test': test(args.selector)
+        case 'verify-release': verify_release()
+        case 'freeze': freeze(args.selector)
+        case 'phpunit':
+            guard()
+            run(['php', 'bin/phpunit'] + sys.argv[2:], env=environment())
+        case 'ci':
+            migrate()
+            run(['php', 'bin/console', 'app:database:check-access', '--configure'], env=environment())
+            verify_release()
+            check()
+            test()
+            run(['php', 'bin/phpunit'], env=environment())
+        case 'shell':
+            guard()
+            run(COMPOSE + ['exec', 'database-test', 'psql', '-X', '-U', USER, '-d', DB])
+        case 'down': run(COMPOSE + ['down'])
+        case 'watch':
+            # Editor saves are local files, not application-state polling.
+            previous = None
+            while True:
+                paths = sorted(list((ROOT / 'database').rglob('*.sql')) + list((ROOT / 'tests/database').rglob('*.sql')) + [ROOT / 'database/manifest.json'])
+                current = [(str(p), p.stat().st_mtime_ns) for p in paths]
+                if current != previous:
+                    previous = current
+                    started = time.monotonic()
+                    try:
+                        apply(args.selector)
+                        check()
+                        test(args.selector)
+                    except (RuntimeError, subprocess.CalledProcessError) as error:
+                        print(error, file=sys.stderr)
+                    print(f'Edit/check/test: {time.monotonic() - started:.2f}s', flush=True)
+                time.sleep(0.25)
+except (RuntimeError, subprocess.CalledProcessError) as error:
+    print(getattr(error, 'stderr', None) or str(error), file=sys.stderr)
+    sys.exit(1)
+except KeyboardInterrupt:
+    pass

@@ -1,0 +1,12 @@
+BEGIN;
+SELECT plan(8);
+SELECT is(braindump.recording_charge_seconds(0, 0), 0::bigint, 'zero charge');
+SELECT is(braindump.recording_charge_seconds(40001, 0), 2::bigint, 'bytes round up');
+SELECT is(braindump.recording_charge_seconds(40000, 10), 10::bigint, 'reported duration is a floor');
+SELECT is(braindump.recording_charge_seconds(9223372036854775807, 0), 230584300921370::bigint, 'bigint ceiling does not overflow');
+SELECT throws_ok($$SELECT braindump.recording_charge_seconds(NULL, 1)$$, '22023', 'invalid_recording_duration', 'reject null bytes');
+SELECT throws_ok($$SELECT braindump.recording_charge_seconds(1, NULL)$$, '22023', 'invalid_recording_duration', 'reject null duration');
+SELECT throws_ok($$SELECT braindump.recording_charge_seconds(-1, 1)$$, '22023', 'invalid_recording_duration', 'reject negative size');
+SELECT throws_ok($$SELECT braindump.recording_charge_seconds(1, 86401)$$, '22023', 'invalid_recording_duration', 'reject invalid duration');
+SELECT * FROM finish();
+ROLLBACK;

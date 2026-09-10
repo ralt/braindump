@@ -94,7 +94,8 @@ php bin/console messenger:consume async           # transcription worker
 Running the tests:
 
 ```bash
-php bin/phpunit
+bin/db-dev up
+bin/db-dev phpunit
 ```
 
 ## Add services as you grow
@@ -178,7 +179,7 @@ Per-user provider API keys are always **encrypted at rest**. Out of the box they
 | `WHISPER_CLI` | Path to the whisper.cpp CLI binary (used when `TRANSCRIBER=local`) | `whisper-cli` |
 | `WHISPER_MODEL` | Path to the ggml model file | `var/whisper/ggml-base.en.bin` |
 | `FFMPEG_BINARY` | Path to ffmpeg (transcodes recordings to 16 kHz WAV for whisper.cpp) | `ffmpeg` |
-| `DATABASE_URL` | Database DSN (SQLite by default; set a `postgresql://…` URL to use Postgres) | SQLite (`var/data.db`) |
+| `DATABASE_URL` | PostgreSQL database DSN | Local PostgreSQL (`app`) |
 | `OPENAI_API_KEY` | **Optional.** Hosted Whisper (`TRANSCRIBER=openai`), LLM titles, AI chat, CI failure analysis | — |
 | `MERCURE_URL` | Mercure hub URL (server-side) | — |
 | `MERCURE_PUBLIC_URL` | Mercure hub URL (browser-side) | — |
@@ -228,3 +229,18 @@ Set environment variables via `upsun variable:create`.
 - **Provider SDKs**: direct calls to Anthropic Messages API + OpenAI-compatible chat completions (per-user encrypted keys)
 - **Vault KMS** for API key encryption (transit encryption on Symfony Cloud)
 - **Symfony Cloud** (formerly Platform.sh) for deployment
+
+Stored routine sources, SQL tests, and the isolated development loop are documented in [database/README.md](database/README.md).
+
+
+### Stored procedure cutover
+
+Application mutations use the versioned SQL API; `src/Model` contains immutable read models. Routine sources are in `database/`, immutable migration snapshots in `migrations/sql/`.
+
+Run `bin/db-dev up` followed by `bin/db-dev ci` for isolated SQL/PHP tests, routine checks, runtime permissions, migration replay and dump/restore verification. `bin/db-dev watch` applies edits and reruns checks. `bin/db-dev freeze YYYYMMDDHHMMSS` freezes changed routines only; commit the snapshots and `database/released.json` together.
+
+At deployment, enable pgcrypto and the five restricted PostgreSQL endpoints, run migrations, and run `app:database:check-access --configure`. Old application workers must stop at cutover. Reset the existing account with `php bin/console app:reset-password USER_UUID` (hidden prompt); automation may use `--password-stdin`. The database issues fresh login tokens. Vault retains the encrypted provider keys.
+
+The reconciliation worker recovers missed dispatch, expired attempts, external effects and orphan audio. Upload and cleanup exclusion uses PostgreSQL session locks, including on network storage. Do not use transaction-pooling middleware for these connections.
+
+Destructive cloud tests run only on an empty `ci-test-YYYY-MM-DD-HHMMSS` development branch marked by `app:database:prepare-ci`; a data-copy preview uses non-destructive smoke tests instead. Production cutover requires its own explicit deployment approval.

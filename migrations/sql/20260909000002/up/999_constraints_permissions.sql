@@ -1,0 +1,11 @@
+CREATE TRIGGER recording_identity_guard BEFORE UPDATE ON public.recording FOR EACH ROW EXECUTE FUNCTION public.immutable_recording_identity();
+CREATE TRIGGER skill_owner_guard BEFORE UPDATE ON public.skill FOR EACH ROW EXECUTE FUNCTION public.immutable_skill_owner();
+CREATE INDEX recording_owner_page ON public.recording(owner_id,created_at DESC,id DESC);
+ALTER INDEX public.idx_recording_search SET (fastupdate=off);
+PERFORM pg_catalog.gin_clean_pending_list('public.idx_recording_search'::regclass);
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM bd_web,bd_oidc,bd_provider,bd_worker,bd_provision;
+REVOKE ALL ON ALL TABLES IN SCHEMA braindump FROM bd_web,bd_oidc,bd_provider,bd_worker,bd_provision;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM bd_web,bd_oidc,bd_provider,bd_worker,bd_provision;
+GRANT SELECT,INSERT,UPDATE,DELETE ON public.messenger_messages TO bd_worker;
+GRANT USAGE,SELECT ON SEQUENCE public.messenger_messages_id_seq TO bd_worker;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;

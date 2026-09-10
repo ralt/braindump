@@ -1,0 +1,18 @@
+services:
+  database-test:
+    build: docker/postgres-test
+    environment:
+      POSTGRES_DB: braindump_test
+      POSTGRES_USER: braindump_test
+      POSTGRES_PASSWORD: disposable-test-only
+    ports:
+      - '127.0.0.1:55432:5432'
+    tmpfs:
+      - /var/lib/postgresql/data
+    volumes:
+      - .:/workspace:ro
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-U', 'braindump_test', '-d', 'braindump_test']
+      interval: 1s
+      timeout: 3s
+      retries: 30

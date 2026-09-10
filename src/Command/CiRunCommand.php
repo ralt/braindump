@@ -171,6 +171,13 @@ class CiRunCommand extends Command
                 $io->warning('Deploy completed with warnings');
             }
 
+            // A successful deploy is not evidence that the optional test hook ran.
+            $deployLog = $this->getActivityLog($deployActivity, $connector);
+            if (!str_contains($deployLog, 'BRAINDUMP_TESTS_PASSED')) {
+                $io->error('Tests did not run against a marked disposable database; refusing to merge.');
+                return Command::FAILURE;
+            }
+
             // 4. Tests passed — decide: auto-merge or notify
             if ($hasSecurityFix) {
                 $io->info('Security advisory found — auto-merging');

@@ -1,0 +1,19 @@
+name: Database and application regressions
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: pdo_pgsql, intl, mbstring, sodium
+          coverage: none
+      - run: composer install --no-interaction --prefer-dist --no-scripts
+      - run: bin/db-dev up
+      - run: bin/db-dev ci
+      - if: always()
+        run: bin/db-dev down

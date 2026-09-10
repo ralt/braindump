@@ -2,8 +2,7 @@
 
 namespace App\Tests\Controller;
 
-use App\Entity\User;
-use Doctrine\ORM\EntityManagerInterface;
+use App\Model\User;
 use App\Tests\DatabaseTestCase;
 
 class SecurityControllerTest extends DatabaseTestCase
@@ -19,16 +18,8 @@ class SecurityControllerTest extends DatabaseTestCase
     public function testLoginWithValidCredentials(): void
     {
         $client = static::createClient();
-        $em = static::getContainer()->get(EntityManagerInterface::class);
 
-        $user = new User();
-        $user->setEmail('login@example.com');
-        $user->setDisplayName('Login User');
-        $user->setPassword(
-            static::getContainer()->get('security.user_password_hasher')->hashPassword($user, 'password')
-        );
-        $em->persist($user);
-        $em->flush();
+        $user = $this->fixtures()->user(email: 'login@example.com', name: 'Login User');
 
         $client->request('GET', '/login');
         $client->submitForm('Sign in', [

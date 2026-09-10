@@ -1,8 +1,7 @@
 #!/bin/sh
 set -e
 
-# Wait for the database when one is configured over TCP (Postgres in Compose). SQLite has
-# no host, so this loop is skipped.
+# Wait for PostgreSQL.
 DB_HOST="$(printf '%s' "${DATABASE_URL:-}" | sed -n 's#.*://[^@]*@\([^:/]*\).*#\1#p')"
 if [ -n "$DB_HOST" ]; then
 	echo "Waiting for database at $DB_HOST ..."
@@ -14,6 +13,8 @@ fi
 # Only the web role prepares the schema and seeds a demo user; the worker just consumes.
 if [ "${RUN_MIGRATIONS:-0}" = "1" ]; then
 	php bin/console doctrine:migrations:migrate --no-interaction --allow-no-migration
+	php bin/console app:database:check-access --configure
+	php bin/console app:search:reindex
 	# Idempotent: create a demo admin on first boot so there's something to log in with.
 	php bin/console app:create-user \
 		"${DEMO_USER_EMAIL:-admin@example.com}" \

@@ -2,15 +2,16 @@
 
 namespace App\Controller;
 
-use App\Entity\Recording;
-use App\Entity\User;
+use App\Model\Recording;
+use App\Database\Connections;
+use App\Service\AudioLock;
+use App\Model\User;
 use App\Enum\RecordingStatus;
-use App\Message\TranscribeRecordingMessage;
-use App\Repository\AiSessionRepository;
-use App\Repository\RecordingRepository;
-use App\Repository\SkillRepository;
+use App\Database\AiSessionCommands;
+use App\Database\RecordingCommands;
+use Doctrine\DBAL\Exception\DriverException;
+use App\Database\SkillCommands;
 use App\Search\SearchProviderInterface;
-use Doctrine\ORM\EntityManagerInterface;
 use Symfony\AI\Platform\Message\Content\Audio;
 use Symfony\AI\Platform\PlatformInterface;
 use Symfony\Bundle\FrameworkBundle\Controller\AbstractController;
@@ -19,7 +20,6 @@ use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\Mercure\Authorization;
-use Symfony\Component\Messenger\MessageBusInterface;
 use Symfony\Component\Routing\Attribute\Route;
 use Symfony\Component\Uid\Uuid;
 
@@ -30,31 +30,12 @@ class RecordingController extends AbstractController
     /** A day, well above what the size cap physically allows — this only rejects garbage. */
     private const int MAX_PLAUSIBLE_DURATION_SECONDS = 86400;
 
-    /**
-     * Audio a single user may upload per rolling 24 hours. It's an abuse ceiling, not a product
-     * limit: nobody records faster than real time, so a human can't reach it by recording — only
-     * by driving the upload endpoint programmatically.
-     *
-     * Rolling rather than per calendar day, which would let someone spend a full budget either
-     * side of midnight and put 48 hours of audio through in a few minutes.
-     */
-    private const int DAILY_RECORDING_LIMIT_SECONDS = 24 * 3600;
-
-    /**
-     * Highest byte rate any realistic speech encoder produces (320 kbps), used to derive the
-     * shortest duration a given file size could possibly represent. Deliberately far above the
-     * 24 kbps the recorder asks for: this is a floor for charging the quota, and setting it near
-     * the expected rate would over-charge anyone whose browser ignored the bitrate hint.
-     */
-    private const int MAX_PLAUSIBLE_BYTES_PER_SECOND = 40000;
-
     public function __construct(
-        private RecordingRepository $recordingRepository,
-        private AiSessionRepository $aiSessionRepository,
-        private SkillRepository $skillRepository,
-        private EntityManagerInterface $em,
-        private MessageBusInterface $bus,
+        private RecordingCommands $recordings,
+        private Connections $connections,
         private SearchProviderInterface $searchProvider,
+        private AiSessionCommands $aiSessionRepository,
+        private SkillCommands $skillRepository,
         private Authorization $mercureAuthorization,
         private PlatformInterface $aiPlatform,
         private string $audioStoragePath,
@@ -68,16 +49,8 @@ class RecordingController extends AbstractController
         $query = $request->query->getString('q');
         $page = max(1, $request->query->getInt('page', 1));
 
-        if ($query !== '') {
-            // Search results stay unpaginated for now — the search backend
-            // doesn't support limit/offset cleanly across providers and the
-            // result sets are typically small in practice.
-            $pager = null;
-            $recordings = $this->searchProvider->search($query, $user);
-        } else {
-            $pager = $this->recordingRepository->paginatedForUser($user, $page);
-            $recordings = $pager->items;
-        }
+        $pager = $query === '' ? $this->recordings->listing($page) : null;
+        $recordings = $query === '' ? $pager->items : $this->searchProvider->search($query, $user);
 
         return $this->render('recording/index.html.twig', [
             'recordings' => $recordings,
@@ -95,39 +68,14 @@ class RecordingController extends AbstractController
         return $this->render('recording/new.html.twig', [
             // Only surfaced when it's nearly gone. A permanent readout of a budget nobody can
             // reach by talking would be noise on the one page that should be about recording.
-            'dailyRemainingSeconds' => $this->remainingDailySeconds($user),
+            'dailyRemainingSeconds' => $this->recordings->remaining(),
         ]);
     }
 
-    /** How much of the rolling 24-hour budget the user has left, never negative. */
-    private function remainingDailySeconds(User $user): int
-    {
-        $used = $this->recordingRepository->recordedSecondsSince(
-            $user,
-            new \DateTimeImmutable('-24 hours'),
-            self::MAX_PLAUSIBLE_BYTES_PER_SECOND,
-        );
-
-        return max(0, self::DAILY_RECORDING_LIMIT_SECONDS - $used);
-    }
-
-    /**
-     * What an upload costs against the quota: what the browser claimed, or the shortest length
-     * this many bytes could represent, whichever is larger. Charging the reported value alone
-     * would make the quota advisory — the field is client-supplied.
-     */
-    private function chargedSeconds(?int $reportedDuration, int $sizeBytes): int
-    {
-        return max(
-            $reportedDuration ?? 0,
-            intdiv($sizeBytes, self::MAX_PLAUSIBLE_BYTES_PER_SECOND),
-        );
-    }
-
     #[Route('/recordings/{id}', name: 'app_recording_show')]
-    public function show(Recording $recording, Request $request): Response
+    public function show(string $id, Request $request): Response
     {
-        $this->denyAccessUnlessGranted('RECORDING_VIEW', $recording);
+        $recording = $this->recordings->get($id);
 
         // Set Mercure authorization cookie for real-time transcription + chat updates
         $this->mercureAuthorization->setCookie($request, ['*']);
@@ -136,9 +84,9 @@ class RecordingController extends AbstractController
     }
 
     #[Route('/recordings/{id}/status-content', name: 'app_recording_status_content', methods: ['GET'])]
-    public function statusContent(Recording $recording): Response
+    public function statusContent(string $id): Response
     {
-        $this->denyAccessUnlessGranted('RECORDING_VIEW', $recording);
+        $recording = $this->recordings->get($id);
 
         return $this->render('recording/_status_content.html.twig', $this->statusContext($recording));
     }
@@ -150,24 +98,23 @@ class RecordingController extends AbstractController
         $user = $this->getUser();
 
         $aiAvailable = $user !== null
-            && $user->getEncryptedAiApiKey() !== null
-            && $recording->getStatus() === RecordingStatus::Completed
-            && $this->isGranted('RECORDING_AI_SESSION', $recording);
+            && $user->hasAiKey
+            && $recording->status === RecordingStatus::Completed;
 
         $aiSession = $aiAvailable
-            ? $this->aiSessionRepository->findOneByRecordingForUser($recording, $user)
+            ? $this->aiSessionRepository->forRecording((string) $recording->id)
             : null;
 
         // An empty session only exists right after the user clicked "Start AI chat" —
         // hand the transcript to the JS controller so it auto-fires the first turn.
-        $autoFirstMessage = ($aiSession !== null && $aiSession->getMessages()->isEmpty())
-            ? ($recording->getTranscription() ?? '')
+        $autoFirstMessage = ($aiSession !== null && $aiSession->messages === [])
+            ? ($recording->transcription ?? '')
             : '';
 
         $activeSkillIds = [];
         if ($aiSession !== null) {
-            foreach ($aiSession->getActiveSkills() as $skill) {
-                $activeSkillIds[] = (string) $skill->getId();
+            foreach ($aiSession->activeSkills as $skill) {
+                $activeSkillIds[] = (string) $skill->id;
             }
         }
 
@@ -175,11 +122,11 @@ class RecordingController extends AbstractController
             'recording' => $recording,
             // The file is the source of truth rather than a column: the transcription worker
             // deletes it on success, and nothing writes back to say so.
-            'audioAvailable' => is_file($this->audioStoragePath . '/' . $recording->getAudioFilePath()),
+            'audioAvailable' => is_file($this->audioStoragePath . '/' . $recording->audioFilePath),
             'aiAvailable' => $aiAvailable,
             'aiSession' => $aiSession,
             'autoFirstMessage' => $autoFirstMessage,
-            'skills' => $user !== null ? $this->skillRepository->findByUser($user) : [],
+            'skills' => $user !== null ? $this->skillRepository->all() : [],
             'activeSkillIds' => $activeSkillIds,
         ];
     }
@@ -212,40 +159,61 @@ class RecordingController extends AbstractController
         $duration = $request->request->getInt('duration');
         $reportedDuration = ($duration > 0 && $duration <= self::MAX_PLAUSIBLE_DURATION_SECONDS) ? $duration : null;
 
-        // Checked before the file is moved into place: over the quota, this upload leaves
-        // nothing behind at all.
-        $remaining = $this->remainingDailySeconds($user);
-        if ($this->chargedSeconds($reportedDuration, $audioFile->getSize()) > $remaining) {
-            return $this->json([
-                'error' => 'Daily recording limit reached — 24 hours of audio in the last 24 hours. '
-                    . 'Uploads resume as your earlier recordings age out of the window.',
-            ], Response::HTTP_TOO_MANY_REQUESTS);
+        $id = $request->headers->get('Idempotency-Key') ?: (string) Uuid::v7();
+        if (!Uuid::isValid($id)) {
+            return $this->json(['error' => 'Invalid upload request ID'], 400);
         }
-
-        $recording = new Recording();
-        $recording->setOwner($user);
-        $recording->setTitle($title);
-        $recording->setMimeType($audioFile->getMimeType() ?? 'audio/webm');
-        $recording->setFileSizeBytes($audioFile->getSize());
-        $recording->setStatus(RecordingStatus::Pending);
-
-        $recording->setDurationSeconds($reportedDuration);
-
-        $filename = $recording->getId() . '.webm';
-        $recording->setAudioFilePath($filename);
-
-        $audioFile->move($this->audioStoragePath, $filename);
-
-        $this->em->persist($recording);
-        $this->em->flush();
-
-        $this->bus->dispatch(new TranscribeRecordingMessage($recording->getId()));
-
+        $id = (string) Uuid::fromString($id);
+        $filename = $id.'.webm';
+        if (!is_dir($this->audioStoragePath) && !mkdir($this->audioStoragePath, 0770, true) && !is_dir($this->audioStoragePath)) {
+            throw new \RuntimeException('Cannot create audio storage.');
+        }
+        $path = $this->audioStoragePath.'/'.$filename;
+        $db = $this->connections->get();
+        if (!AudioLock::acquire($db, $filename)) {
+            return $this->json(['error' => 'Upload is in progress; retry with the same request ID'], 409);
+        }
+        $handle = false;
+        $staged = false;
+        try {
+            $handle = @fopen($path, 'x+b');
+            $staged = $handle !== false;
+            if (!$staged) {
+                // Accepted retries may reuse bytes, but never overwrite another upload.
+                try { $this->recordings->get($id); }
+                catch (\Symfony\Component\HttpKernel\Exception\NotFoundHttpException) {
+                    return $this->json(['error' => 'Upload staging exists; retry later'], 409);
+                }
+            }
+            if ($staged) {
+                $source = fopen($audioFile->getPathname(), 'rb');
+                if ($source === false) { throw new \RuntimeException('Cannot read upload.'); }
+                try {
+                    if (stream_copy_to_stream($source, $handle) !== $audioFile->getSize() || !fflush($handle)) {
+                        throw new \RuntimeException('Cannot persist complete upload.');
+                    }
+                } finally { fclose($source); }
+            }
+            $result = $this->recordings->create($id, $title, $filename, $audioFile->getMimeType() ?? 'audio/webm', $audioFile->getSize(), $reportedDuration, hash_file('sha256', $audioFile->getPathname()));
+            if (!$result['created'] && $staged) { unlink($path); }
+        } catch (DriverException $e) {
+            // Definite domain rejection can remove this staged file. An ambiguous connection
+            // failure keeps it for reconciliation; it might have committed successfully.
+            if (in_array($e->getSQLState(), ['P0001', '22023', '23505'], true)) {
+                if ($staged) { unlink($path); }
+                return $this->json(['error' => $e->getSQLState() === 'P0001' ? 'Daily recording limit reached — 24 hours of audio in the last 24 hours.' : 'Invalid or conflicting upload request'], $e->getSQLState() === 'P0001' ? 429 : 409);
+            }
+            throw $e;
+        } finally {
+            if (is_resource($handle)) { fclose($handle); }
+            AudioLock::release($db, $filename);
+        }
+        // The reconciler finds the pending database row even if this HTTP process dies now.
         return $this->json([
-            'id' => $recording->getId(),
-            'status' => $recording->getStatus()->value,
-            'redirect' => $this->generateUrl('app_recording_show', ['id' => $recording->getId()]),
-        ], Response::HTTP_CREATED);
+            'id' => $id,
+            'status' => $result['status'],
+            'redirect' => $this->generateUrl('app_recording_show', ['id' => $id]),
+        ], $result['created'] ? 201 : 200);
     }
 
     /**
@@ -254,80 +222,66 @@ class RecordingController extends AbstractController
      * want the file back to process it elsewhere.
      */
     #[Route('/recordings/{id}/audio', name: 'app_recording_audio', methods: ['GET'])]
-    public function audio(Recording $recording): Response
+    public function audio(string $id): Response
     {
-        $this->denyAccessUnlessGranted('RECORDING_VIEW', $recording);
+        $recording = $this->recordings->get($id);
 
-        $audioPath = $this->audioStoragePath . '/' . $recording->getAudioFilePath();
+        $audioPath = $this->audioStoragePath . '/' . $recording->audioFilePath;
         if (!is_file($audioPath)) {
             throw $this->createNotFoundException('The audio for this recording is no longer stored.');
         }
 
-        $title = $recording->getTitle() !== '' ? $recording->getTitle() : 'recording';
+        $title = $recording->title !== '' ? $recording->title : 'recording';
         $downloadName = preg_replace('/[^A-Za-z0-9 _-]+/', '', $title) . '.webm';
 
         return $this->file($audioPath, $downloadName);
     }
 
     #[Route('/api/recordings/{id}/retry', name: 'api_recording_retry', methods: ['POST'])]
-    public function retry(Recording $recording, Request $request): Response
+    public function retry(string $id, Request $request): Response
     {
-        $this->denyAccessUnlessGranted('RECORDING_EDIT', $recording);
+        $recording = $this->recordings->get($id);
 
         if (!$this->isCsrfTokenValid('retry', $request->request->getString('_token'))) {
             throw $this->createAccessDeniedException();
         }
 
-        if ($recording->getStatus() !== RecordingStatus::Failed) {
+        if ($recording->status !== RecordingStatus::Failed) {
             $this->addFlash('error', 'Only failed recordings can be retried.');
-            return $this->redirectToRoute('app_recording_show', ['id' => $recording->getId()]);
+            return $this->redirectToRoute('app_recording_show', ['id' => $recording->id]);
         }
 
-        $recording->setStatus(RecordingStatus::Pending);
-        $recording->setErrorMessage(null);
-        $this->em->flush();
-
-        $this->bus->dispatch(new TranscribeRecordingMessage($recording->getId()));
+        $this->recordings->retry($id);
 
         $this->addFlash('success', 'Transcription retry queued.');
-        return $this->redirectToRoute('app_recording_show', ['id' => $recording->getId()]);
+        return $this->redirectToRoute('app_recording_show', ['id' => $recording->id]);
     }
 
     #[Route('/api/recordings/{id}/delete', name: 'api_recording_delete', methods: ['POST'])]
-    public function delete(Recording $recording, Request $request): Response
+    public function delete(string $id, Request $request): Response
     {
-        $this->denyAccessUnlessGranted('RECORDING_DELETE', $recording);
+        $recording = $this->recordings->get($id);
 
         if (!$this->isCsrfTokenValid('delete-recording', $request->request->getString('_token'))) {
             throw $this->createAccessDeniedException();
         }
 
-        // Delete audio file
-        $audioPath = $this->audioStoragePath . '/' . $recording->getAudioFilePath();
-        if (file_exists($audioPath)) {
-            unlink($audioPath);
-        }
-
-        // Remove search index entry
-        $this->searchProvider->remove($recording);
-
-        $this->em->remove($recording);
-        $this->em->flush();
+        $this->recordings->delete($id);
 
         $this->addFlash('success', 'Recording deleted.');
         return $this->redirectToRoute('app_recording_index');
     }
 
     #[Route('/api/recordings/{id}/status', name: 'api_recording_status', methods: ['GET'])]
-    public function status(Recording $recording): JsonResponse
+    public function status(string $id): JsonResponse
     {
-        $this->denyAccessUnlessGranted('RECORDING_VIEW', $recording);
+        $recording = $this->recordings->get($id);
 
         return $this->json([
-            'status' => $recording->getStatus()->value,
-            'transcription' => $recording->getTranscription(),
-            'errorMessage' => $recording->getErrorMessage(),
-            'title' => $recording->getTitle(),
+            'status' => $recording->status->value,
+            'transcription' => $recording->transcription,
+            'errorMessage' => $recording->errorMessage,
+            'title' => $recording->title,
         ]);
     }
 

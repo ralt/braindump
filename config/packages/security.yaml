@@ -1,12 +1,5 @@
 security:
-    password_hashers:
-        Symfony\Component\Security\Core\User\PasswordAuthenticatedUserInterface: 'auto'
-
     providers:
-        app_user_provider:
-            entity:
-                class: App\Entity\User
-                property: email
         oidc_user_provider:
             id: App\Security\OidcUserProvider
 
@@ -15,14 +8,11 @@ security:
             pattern: ^/(_profiler|_wdt|assets|build)/
             security: false
         main:
-            lazy: true
-            provider: app_user_provider
-            entry_point: form_login
-            form_login:
-                login_path: app_login
-                check_path: app_login
-                default_target_path: app_recording_index
-                enable_csrf: true
+            stateless: true
+            provider: oidc_user_provider
+            entry_point: App\Security\DatabaseAuthenticator
+            custom_authenticators:
+                - App\Security\DatabaseAuthenticator
             oidc:
                 check_path: /oidc/callback
                 login_path: app_login_oidc
@@ -32,18 +22,6 @@ security:
                 default_target_path: app_recording_index
                 failure_path: app_login
                 provider: oidc_user_provider
-            logout:
-                path: app_logout
-                target: app_login
-            remember_me:
-                secret: '%kernel.secret%'
-                # 30 days — keeps users signed in across browser restarts so a
-                # recording session isn't suddenly killed by an idle timeout.
-                lifetime: 2592000
-                secure: auto
-                samesite: lax
-                always_remember_me: true
-
     access_control:
         - { path: ^/login, roles: PUBLIC_ACCESS }
         - { path: ^/oidc, roles: PUBLIC_ACCESS }
@@ -52,12 +30,3 @@ security:
 
     role_hierarchy:
         ROLE_ADMIN: ROLE_USER
-
-when@test:
-    security:
-        password_hashers:
-            Symfony\Component\Security\Core\User\PasswordAuthenticatedUserInterface:
-                algorithm: auto
-                cost: 4
-                time_cost: 3
-                memory_cost: 10

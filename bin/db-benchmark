@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Compare HEAD with the working tree, using only dedicated disposable PostgreSQL databases."""
+import argparse
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import statistics
+import subprocess
+import tarfile
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent.parent
+COMPOSE = ['docker', 'compose', '-p', 'braindump-db-dev', '-f', str(ROOT / 'compose.database-test.yaml')]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--baseline', default='e01723e09f0d071cad2f440190b2d6a576da6049', help='Original ORM application revision')
+parser.add_argument('--iterations', type=int, default=200)
+parser.add_argument('--rounds', type=int, default=3)
+parser.add_argument('--rows', type=int, nargs='+', default=[100, 1000])
+parser.add_argument('--workers', type=int, default=4)
+parser.add_argument('--index-state', choices=['settled', 'fresh'], default='settled', help='settled runs VACUUM ANALYZE after fixture loading; fresh skips cleanup and uses each version\'s index policy')
+parser.add_argument('--output', default='benchmarks/results.json')
+args = parser.parse_args()
+if min(args.iterations, args.rounds, args.workers, *args.rows) < 1 or max(args.rows) > 20000 or args.workers > 20:
+    parser.error('Positive sizes required; at most 20000 recordings per user.')
+
+def run(command, **kwargs):
+    return subprocess.run(command, check=True, text=True, capture_output=True, **kwargs).stdout
+
+def sql(query, db='braindump_test'):
+    return run(COMPOSE + ['exec', '-T', 'database-test', 'psql', '-XAtq', '-v', 'ON_ERROR_STOP=1', '-U', 'braindump_test', '-d', db], input=query).strip()
+
+def env(db):
+    return dict(os.environ, APP_ENV='benchmark', APP_DEBUG='0', DATABASE_URL=f'postgresql://braindump_test:disposable-test-only@127.0.0.1:55432/{db}?serverVersion=16&charset=utf8', **{f'DATABASE_{r.upper()}_URL': f'postgresql://bd_{r}:bd_{r}_local@127.0.0.1:55432/{db}?serverVersion=16&charset=utf8' for r in ['web', 'oidc', 'provider', 'worker', 'provision']})
+
+def php(root, variant, action, iterations=0):
+    try:
+        return run(['php', str(ROOT / 'benchmarks/database.php'), str(root), variant, action, str(iterations)], env=env(databases[variant]), cwd=root)
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(error.stdout + error.stderr) from error
+
+def summarize(samples):
+    ordered = sorted(samples)
+    return {'n': len(samples), 'median_ms': statistics.median(samples), 'p95_ms': ordered[min(len(ordered)-1, int(len(ordered)*0.95))], 'mean_ms': statistics.mean(samples), 'sequential_ops_s': 1000/statistics.mean(samples)}
+
+def save_report():
+    destination = ROOT / args.output
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(json.dumps(report, indent=2)+'\n')
+    return destination
+
+def concurrent(root, variant, operation, same_user, directory):
+    barrier = Path(directory) / f'{variant}-{operation}-{same_user}'
+    processes = []
+    try:
+        for slot in range(args.workers):
+            processes.append(subprocess.Popen(['php', str(ROOT / 'benchmarks/database.php'), str(root), variant, 'read', str(args.iterations), operation], env=dict(env(databases[variant]), BENCHMARK_START_FILE=str(barrier), BENCHMARK_USER=str(1 if same_user else slot+1)), cwd=root, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+        deadline = time.monotonic() + 60
+        while len(list(Path(directory).glob(barrier.name+'.*.ready'))) != args.workers:
+            for process in processes:
+                if process.poll() is not None:
+                    raise RuntimeError('Benchmark worker stopped before barrier: '+str(process.communicate()))
+            if time.monotonic() > deadline:
+                raise RuntimeError('Workers did not reach benchmark barrier')
+            time.sleep(0.01)
+        started = time.monotonic()
+        barrier.touch()
+        samples = []
+        hashes = []
+        for process in processes:
+            stdout, stderr = process.communicate(timeout=60)
+            if process.returncode:
+                raise RuntimeError(stdout+stderr)
+            data = json.loads(stdout)['operations'][operation]
+            samples.extend(data['samples_ms'])
+            hashes.append(data['result_hash'])
+        elapsed = time.monotonic()-started
+        return {**summarize(samples), 'wall_ops_s': len(samples)/elapsed, 'samples_ms': samples, 'result_hashes': hashes}
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+
+if sql('SELECT purpose FROM test_guard.identity') != 'braindump-disposable-tests':
+    raise RuntimeError('Start bin/db-dev up first; benchmark requires the disposable database guard.')
+databases = {v: f'braindump_bench_{os.getpid()}_{v}' for v in ['before', 'after']}
+report = {'baseline': run(['git', 'rev-parse', args.baseline], cwd=ROOT).strip(), 'timestamp_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'users': 20, 'iterations_per_round': args.iterations, 'rounds': args.rounds, 'workloads': {}, 'password': {}}
+report['index_state'] = args.index_state
+fingerprint = hashlib.sha256()
+for folder in ['src', 'config', 'database', 'migrations']:
+    for path in sorted((ROOT / folder).rglob('*')):
+        if path.is_file():
+            fingerprint.update(str(path.relative_to(ROOT)).encode()+b'\0'+path.read_bytes()+b'\0')
+report['working_tree_sha256'] = fingerprint.hexdigest()
+report['method'] = 'Warm service calls, debug disabled, connection reuse, entity manager cleared per call; includes user refresh/session resolution, excludes HTTP/kernel boot and external providers.'
+created = []
+with tempfile.TemporaryDirectory(prefix='braindump-benchmark-') as scratch:
+    before = Path(scratch) / 'before'
+    before.mkdir()
+    archive = subprocess.check_output(['git', 'archive', args.baseline], cwd=ROOT)
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        tar.extractall(before, filter='data')
+    (before / 'vendor').symlink_to(ROOT / 'vendor', target_is_directory=True)
+    roots = {'before': before, 'after': ROOT}
+    try:
+        for variant, db in databases.items():
+            sql(f'CREATE DATABASE {db}')
+            created.append(db)
+            sql((ROOT / 'docker/postgres-test/init.sql').read_text(), db)
+            php(roots[variant], variant, 'migrate')
+            sql('CREATE EXTENSION IF NOT EXISTS pgstattuple', db)
+            # Control background maintenance in these disposable fixtures so before/after
+            # cannot get different GIN pending-list states during a timed run.
+            sql('ALTER TABLE public.recording SET (autovacuum_enabled=false)', db)
+        for rows in args.rows:
+            print(f'Seeding {20 * rows} recordings ({rows} per user)…', flush=True)
+            for variant, db in databases.items():
+                sql('TRUNCATE public."user" CASCADE;', db)
+                sql(f"""
+                    INSERT INTO public."user"(id,email,roles,display_name,created_at)
+                    SELECT md5('user'||u)::uuid,'bench'||u||'@example.test','[]','Benchmark '||u,now() FROM generate_series(1,20) u;
+                    INSERT INTO recording(id,owner_id,title,audio_file_path,mime_type,file_size_bytes,duration_seconds,status,transcription,created_at,updated_at)
+                    SELECT md5('recording'||u||':'||i)::uuid,md5('user'||u)::uuid,
+                      CASE WHEN i%20=0 THEN 'needle ' ELSE 'recording ' END || i,
+                      md5('recording'||u||':'||i)::uuid||'.webm','audio/webm',40000,60,'completed',repeat('A synthetic transcript about database development. ',40),
+                      date_trunc('hour',now() AT TIME ZONE 'UTC')-i*interval '1 hour',now()
+                    FROM generate_series(1,20) u CROSS JOIN generate_series(1,{rows}) i;
+                """, db)
+                if variant == 'after':
+                    sql("INSERT INTO braindump.recording_usage SELECT id,owner_id,created_at AT TIME ZONE 'UTC',60,public.digest(id::text,'sha256') FROM recording", db)
+                sql('ANALYZE', db)
+                if args.index_state == 'settled':
+                    sql('VACUUM ANALYZE public.recording', db)
+                report.setdefault('index_observations', {}).setdefault(str(rows), {})[variant] = json.loads(sql("SELECT json_build_object('gin', (SELECT row_to_json(g) FROM pgstatginindex('idx_recording_search') g), 'table_bytes',pg_relation_size('recording'), 'vector', (SELECT search_vector::text FROM recording WHERE id=md5('recording1:1')::uuid))", db))
+            collected = {'before': {}, 'after': {}}
+            for round_number in range(args.rounds):
+                for variant in (['before', 'after'] if round_number % 2 == 0 else ['after', 'before']):
+                    print(f'  Round {round_number+1}/{args.rounds}: {variant}', flush=True)
+                    data = json.loads(php(roots[variant], variant, 'read', args.iterations))
+                    report['runtime'] = {k: data[k] for k in ['php', 'postgres']}
+                    for op, values in data['operations'].items():
+                        collected[variant].setdefault(op, {'samples_ms': [], 'result_hash': values['result_hash']})['samples_ms'].extend(values['samples_ms'])
+            output = {}
+            for op in collected['before']:
+                if collected['before'][op]['result_hash'] != collected['after'][op]['result_hash']:
+                    raise RuntimeError(f'Before/after results differ: {rows} rows, {op}')
+                output[op] = {v: summarize(collected[v][op]['samples_ms']) for v in collected}
+                output[op]['median_change_percent'] = 100*(output[op]['after']['median_ms']/output[op]['before']['median_ms']-1)
+            report['workloads'][str(rows)] = {'summary': output, 'raw': collected}
+            save_report()
+        report['concurrency'] = {'rows_per_user': args.rows[-1], 'workers': args.workers, 'workloads': {}}
+        for same_user in [True, False]:
+            for operation in ['list', 'detail', 'quota']:
+                key = operation+('_same_user' if same_user else '_different_users')
+                print(f'Concurrent benchmark: {key}, {args.workers} workers', flush=True)
+                report['concurrency']['workloads'][key] = results = {}
+                for variant in ['before', 'after']:
+                    results[variant] = concurrent(roots[variant], variant, operation, same_user, scratch)
+                if results['before']['result_hashes'] != results['after']['result_hashes']:
+                    raise RuntimeError('Concurrent outcomes differ: '+key)
+                save_report()
+        for variant in ['before', 'after']:
+            print(f'Password verification: {variant}', flush=True)
+            data = json.loads(php(roots[variant], variant, 'password', 12))
+            report['password'][variant] = {'auto_hash_info': data['auto_hash_info'], 'operations': {k: {**summarize(v['samples_ms']), **v} for k,v in data['operations'].items()}}
+            save_report()
+        destination = save_report()
+        print(f'Results: {destination}')
+        for rows, data in report['workloads'].items():
+            for op, result in data['summary'].items():
+                print(f"{rows:>5} rows/user {op:>8}: {result['before']['median_ms']:.3f} → {result['after']['median_ms']:.3f} ms ({result['median_change_percent']:+.1f}%)")
+    finally:
+        for db in created:
+            sql(f'DROP DATABASE {db} WITH (FORCE)')

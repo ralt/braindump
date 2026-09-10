@@ -1,17 +1,15 @@
 <?php
 
+declare(strict_types=1);
+
 namespace App\Controller;
 
-use App\Entity\AiMessage;
-use App\Entity\AiSession;
-use App\Entity\Recording;
-use App\Entity\Skill;
-use App\Entity\User;
-use App\Enum\AiMessageRole;
-use App\Repository\AiSessionRepository;
-use App\Repository\SkillRepository;
+use App\Database\AiSessionCommands;
+use App\Database\RecordingCommands;
+use App\Database\SkillCommands;
+use App\Model\AiSession;
 use App\Service\AiChatClient\AiChatClientFactory;
-use Doctrine\ORM\EntityManagerInterface;
+use Psr\Log\LoggerInterface;
 use Symfony\Bundle\FrameworkBundle\Controller\AbstractController;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
@@ -19,238 +17,103 @@ use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\Mercure\HubInterface;
 use Symfony\Component\Mercure\Update;
 use Symfony\Component\Routing\Attribute\Route;
+use Symfony\Component\Uid\Uuid;
 
-class AiSessionController extends AbstractController
+final class AiSessionController extends AbstractController
 {
     private const SYSTEM_PROMPT = <<<'PROMPT'
         You are a writing assistant. The user has recorded speech that has been transcribed. They will ask you to rewrite, edit, restructure, summarize, reformat, or otherwise transform the text. Your only job is to produce rewritten text. Do not answer questions outside the writing task, do not browse the web, do not execute code, and do not perform research. If the user asks for something outside rewriting/editing, briefly redirect them back to the writing task.
         PROMPT;
 
     public function __construct(
-        private EntityManagerInterface $em,
         private HubInterface $hub,
         private AiChatClientFactory $chatClientFactory,
-        private AiSessionRepository $sessions,
-        private SkillRepository $skills,
+        private AiSessionCommands $sessions,
+        private RecordingCommands $recordings,
+        private SkillCommands $skills,
+        private LoggerInterface $logger,
     ) {}
 
     #[Route('/api/recordings/{id}/ai-chat/start', name: 'api_ai_chat_start', methods: ['POST'])]
-    public function startChat(Recording $recording, Request $request): JsonResponse
+    public function startChat(string $id, Request $request): JsonResponse
     {
-        $this->denyAccessUnlessGranted('RECORDING_AI_SESSION', $recording);
-
-        /** @var User $user */
-        $user = $this->getUser();
-
-        if ($user->getEncryptedAiApiKey() === null) {
-            return $this->json(['error' => 'AI provider API key not configured'], Response::HTTP_BAD_REQUEST);
-        }
-
-        $session = $this->sessions->findOneByRecordingForUser($recording, $user);
-        if ($session === null) {
-            $session = (new AiSession())
-                ->setRecording($recording)
-                ->setUser($user);
-            $this->em->persist($session);
-
-            // Pre-activate any skills the user picked on the start card so the
-            // auto-fired first turn already runs with them in the system prompt.
-            $data = json_decode($request->getContent(), true);
-            $requestedIds = array_map('strval', (array) (($data['skillIds'] ?? [])));
-            foreach ($requestedIds as $skillId) {
-                $skill = $this->skills->find($skillId);
-                if ($skill instanceof Skill && $skill->getUser()->getId()->equals($user->getId())) {
-                    $session->addActiveSkill($skill);
-                }
-            }
-
-            $this->em->flush();
-        }
-
-        // Render the chat card so the client can swap it in-place. autoFirstMessage
-        // carries the transcript so the chat controller fires the first turn on connect.
+        $data = $request->toArray();
+        $recording = $this->recordings->get($id);
+        $session = $this->sessions->start($id, (array) ($data['skillIds'] ?? []));
         $html = $this->renderView('recording/_chat_card.html.twig', [
             'aiSession' => $session,
-            'messages' => $session->getMessages(),
-            'autoFirstMessage' => $recording->getTranscription() ?? '',
-            'skills' => $this->skills->findByUser($user),
+            'messages' => $session->messages,
+            'autoFirstMessage' => $session->messages === [] ? ($recording->transcription ?? '') : '',
+            'skills' => $this->skills->all(),
             'activeSkillIds' => $this->activeSkillIds($session),
         ]);
-
-        return $this->json([
-            'sessionId' => (string) $session->getId(),
-            'html' => $html,
-        ]);
+        return $this->json(['sessionId' => (string) $session->id, 'html' => $html]);
     }
 
     #[Route('/api/ai-sessions/{id}/messages', name: 'api_ai_session_message', methods: ['POST'])]
-    public function postMessage(AiSession $session, Request $request): Response
+    public function postMessage(string $id, Request $request): Response
     {
-        $this->assertSessionOwner($session);
-
-        $data = json_decode($request->getContent(), true);
+        $data = $request->toArray();
         $content = trim((string) ($data['content'] ?? ''));
-        if ($content === '') {
-            return $this->json(['error' => 'Empty message'], Response::HTTP_BAD_REQUEST);
-        }
-
+        $requestId = (string) ($data['requestId'] ?? '');
+        if (!Uuid::isValid($requestId)) { return $this->json(['error' => 'A valid message request ID is required'], 400); }
+        // Fetch/decrypt the key before accepting the turn. No database lock spans Vault I/O.
+        [$client, $apiKey] = $this->chatClientFactory->forUser($this->getUser());
+        $turn = $this->sessions->begin($id, $requestId, $content);
+        if ($turn['completion_token'] === null) { return new Response(null, 204); }
         ignore_user_abort(true);
-        @set_time_limit(0);
-
-        $topic = 'ai-session/' . $session->getId();
-
-        // Capture the existing conversation BEFORE adding the new user message,
-        // so we can build the provider history without depending on collection state.
-        $history = [];
-        foreach ($session->getMessages() as $msg) {
-            $history[] = [
-                'role' => $msg->getRole()->value,
-                'content' => $msg->getContent(),
-            ];
-        }
-        $history[] = ['role' => AiMessageRole::User->value, 'content' => $content];
-
-        $userMessage = (new AiMessage())
-            ->setRole(AiMessageRole::User)
-            ->setContent($content);
-        $session->addMessage($userMessage);
-        $this->em->persist($userMessage);
-        $this->em->flush();
-
-        $this->hub->publish(new Update($topic, json_encode([
-            'type' => 'user',
-            'messageId' => (string) $userMessage->getId(),
-            'content' => $content,
-        ])));
-
-        $assistantMessage = (new AiMessage())
-            ->setRole(AiMessageRole::Assistant)
-            ->setContent('');
-        $session->addMessage($assistantMessage);
-        $this->em->persist($assistantMessage);
-        $this->em->flush();
-        $assistantMessageId = (string) $assistantMessage->getId();
-        $assistantBuffer = '';
-
+        $topic = 'ai-session/'.$id;
+        $this->publish($topic, ['type' => 'user', 'turnId' => $turn['id'], 'messageId' => $turn['user_message_id'], 'content' => $content]);
+        $parts = [self::SYSTEM_PROMPT];
+        foreach ($turn['skills'] as $skill) { $parts[] = sprintf("\n## Skill: %s\n\n%s", $skill['name'], $skill['instructions']); }
+        $buffer = '';
         try {
-            [$client, $apiKey] = $this->chatClientFactory->forUser($session->getUser());
-
-            $systemPrompt = $this->buildSystemPrompt($session);
-            foreach ($client->streamCompletion($apiKey, $systemPrompt, $history) as $delta) {
-                $assistantBuffer .= $delta;
-                $this->hub->publish(new Update($topic, json_encode([
-                    'type' => 'delta',
-                    'messageId' => $assistantMessageId,
-                    'content' => $delta,
-                ])));
+            foreach ($client->streamCompletion($apiKey, implode("\n", $parts), $turn['history']) as $delta) {
+                $buffer .= $delta;
+                $this->publish($topic, ['type' => 'delta', 'messageId' => $turn['assistant_message_id'], 'content' => $delta]);
             }
         } catch (\Throwable $e) {
-            $this->em->remove($assistantMessage);
-            $this->em->flush();
-            $this->hub->publish(new Update($topic, json_encode([
-                'type' => 'error',
-                'message' => 'AI provider error: ' . $e->getMessage(),
-            ])));
-            return new Response(null, Response::HTTP_NO_CONTENT);
+            $this->sessions->fail($turn['id'], $turn['completion_token']);
+            $this->logger->error('AI provider request failed', ['turn' => $turn['id'], 'exception' => $e]);
+            $this->publish($topic, ['type' => 'error', 'message' => 'AI provider request failed.']);
+            return new Response(null, 204);
         }
-
-        if ($assistantBuffer === '') {
-            $this->em->remove($assistantMessage);
-        } else {
-            $assistantMessage->setContent($assistantBuffer);
+        // Completion authority is the bounded turn capability, independent of login expiry.
+        // A failed/uncertain database commit is never translated into a provider failure.
+        if ($this->sessions->finish($turn['id'], $turn['completion_token'], $buffer)) {
+            $this->publish($topic, ['type' => 'done', 'messageId' => $turn['assistant_message_id']]);
         }
-        $this->em->flush();
+        return new Response(null, 204);
+    }
 
-        $this->hub->publish(new Update($topic, json_encode([
-            'type' => 'done',
-            'messageId' => $assistantMessageId,
-        ])));
-
-        return new Response(null, Response::HTTP_NO_CONTENT);
+    #[Route('/api/ai-turns/{id}/cancel', name: 'api_ai_turn_cancel', methods: ['POST'])]
+    public function cancel(string $id): JsonResponse
+    {
+        $this->sessions->cancel($id);
+        return $this->json(['ok' => true]);
     }
 
     #[Route('/api/ai-sessions/{id}/clear', name: 'api_ai_session_clear', methods: ['POST'])]
-    public function clear(AiSession $session): JsonResponse
+    public function clear(string $id): JsonResponse
     {
-        $this->assertSessionOwner($session);
-
-        // Drop the whole session (cascades to messages) so the recording page falls
-        // back to the "Start AI chat" button on reload — no half-empty placeholder.
-        $this->em->remove($session);
-        $this->em->flush();
-
+        $this->sessions->clear($id);
         return $this->json(['ok' => true]);
     }
 
     #[Route('/api/ai-sessions/{id}/skills', name: 'api_ai_session_skills', methods: ['POST'])]
-    public function setActiveSkills(AiSession $session, Request $request): JsonResponse
+    public function setActiveSkills(string $id, Request $request): JsonResponse
     {
-        $this->assertSessionOwner($session);
-
-        $data = json_decode($request->getContent(), true);
-        $requestedIds = array_map('strval', (array) ($data['skillIds'] ?? []));
-
-        // Resolve the requested IDs to actual Skill rows that belong to this user —
-        // anything else is silently ignored, no cross-user activation.
-        /** @var User $user */
-        $user = $this->getUser();
-        $valid = [];
-        foreach ($requestedIds as $skillId) {
-            $skill = $this->skills->find($skillId);
-            if ($skill instanceof Skill && $skill->getUser()->getId()->equals($user->getId())) {
-                $valid[(string) $skill->getId()] = $skill;
-            }
-        }
-
-        // Remove ones that are no longer requested
-        foreach ($session->getActiveSkills()->toArray() as $existing) {
-            if (!isset($valid[(string) $existing->getId()])) {
-                $session->removeActiveSkill($existing);
-            }
-        }
-        // Add newly requested ones
-        foreach ($valid as $skill) {
-            $session->addActiveSkill($skill);
-        }
-        $this->em->flush();
-
-        return $this->json([
-            'activeSkillIds' => array_keys($valid),
-        ]);
+        return $this->json(['activeSkillIds' => $this->sessions->setSkills($id, (array) ($request->toArray()['skillIds'] ?? []))]);
     }
 
-    private function buildSystemPrompt(AiSession $session): string
-    {
-        $skills = $session->getActiveSkills();
-        if ($skills->count() === 0) {
-            return self::SYSTEM_PROMPT;
-        }
-
-        $parts = [self::SYSTEM_PROMPT];
-        $parts[] = "\nThe user has activated the following skills for this conversation. Apply their guidance to every response.";
-        foreach ($skills as $skill) {
-            $parts[] = sprintf("\n## Skill: %s\n\n%s", $skill->getName(), $skill->getInstructions());
-        }
-        return implode("\n", $parts);
-    }
-
-    /** @return string[] */
     private function activeSkillIds(AiSession $session): array
     {
-        $ids = [];
-        foreach ($session->getActiveSkills() as $skill) {
-            $ids[] = (string) $skill->getId();
-        }
-        return $ids;
+        return array_map(static fn ($skill) => (string) $skill->id, $session->activeSkills);
     }
 
-    private function assertSessionOwner(AiSession $session): void
+    private function publish(string $topic, array $payload): void
     {
-        /** @var User $user */
-        $user = $this->getUser();
-
-        if (!$session->getUser()->getId()->equals($user->getId())) {
-            throw $this->createAccessDeniedException();
-        }
+        try { $this->hub->publish(new Update($topic, json_encode($payload, JSON_THROW_ON_ERROR))); }
+        catch (\Throwable $e) { $this->logger->warning('Chat notification failed', ['topic' => $topic, 'exception' => $e]); }
     }
 }

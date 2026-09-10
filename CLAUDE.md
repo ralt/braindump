@@ -44,14 +44,15 @@ symfony server:start
 # Local Mercure hub
 ./mercure run --config Caddyfile.mercure --adapter caddyfile
 
-# Workers (--sleep=60 avoids poll spam on SQLite; not needed on Symfony Cloud where LISTEN/NOTIFY is used)
+# Workers (PostgreSQL LISTEN/NOTIFY wakes the consumer)
 php bin/console messenger:consume async --time-limit=3600 --sleep=60
 
 # Create user
 php bin/console app:create-user <email> <password> <display-name> [--admin]
 
 # Run tests
-php bin/phpunit
+bin/db-dev up
+bin/db-dev phpunit
 ```
 
 ## Environment Variables

@@ -2,15 +2,17 @@
 
 namespace App\Tests\MessageHandler;
 
-use App\Entity\Recording;
-use App\Entity\User;
+use App\Model\Recording;
+use App\Model\User;
 use App\Enum\RecordingStatus;
 use App\Message\TranscribeRecordingMessage;
 use App\MessageHandler\TranscribeRecordingHandler;
 use App\Search\SearchProviderInterface;
 use App\Tests\DatabaseTestCase;
+use App\Database\Connections;
+use App\Service\WorkReconciler;
+use Symfony\Component\Messenger\MessageBusInterface;
 use App\Transcription\TranscriberInterface;
-use Doctrine\ORM\EntityManagerInterface;
 use Psr\Log\NullLogger;
 use Symfony\AI\Platform\PlatformInterface;
 use Symfony\Component\Mercure\HubInterface;
@@ -45,8 +47,8 @@ class TranscribeRecordingHandlerTest extends DatabaseTestCase
     {
         $recording = $this->handle('the quick brown fox');
 
-        self::assertSame(RecordingStatus::Completed, $recording->getStatus());
-        self::assertSame('the quick brown fox', $recording->getTranscription());
+        self::assertSame(RecordingStatus::Completed, $recording->status);
+        self::assertSame('the quick brown fox', $recording->transcription);
         self::assertFileDoesNotExist($this->audioPathFor($recording));
     }
 
@@ -54,7 +56,7 @@ class TranscribeRecordingHandlerTest extends DatabaseTestCase
     {
         $recording = $this->handle(new \RuntimeException('whisper exploded'));
 
-        self::assertSame(RecordingStatus::Failed, $recording->getStatus());
+        self::assertSame(RecordingStatus::Failed, $recording->status);
         self::assertFileExists($this->audioPathFor($recording));
     }
 
@@ -71,8 +73,7 @@ class TranscribeRecordingHandlerTest extends DatabaseTestCase
 
     private function handle(string|\Throwable $transcriberResult): Recording
     {
-        $em = static::getContainer()->get(EntityManagerInterface::class);
-        $recording = $this->createRecording($em);
+        $recording = $this->createRecording();
 
         $transcriber = $this->createStub(TranscriberInterface::class);
         $expectation = $transcriber->method('transcribe');
@@ -85,47 +86,39 @@ class TranscribeRecordingHandlerTest extends DatabaseTestCase
         $platform->method('invoke')->willThrowException(new \RuntimeException('no platform'));
 
         $handler = new TranscribeRecordingHandler(
-            $em,
+            static::getContainer()->get(Connections::class),
             $transcriber,
             $platform,
             $this->createStub(HubInterface::class),
-            $this->createStub(SearchProviderInterface::class),
             new NullLogger(),
             $this->storagePath,
         );
 
-        $handler(new TranscribeRecordingMessage($recording->getId()));
+        $handler(new TranscribeRecordingMessage($recording->id));
 
-        $em->refresh($recording);
+        $reconciler = new WorkReconciler(
+            static::getContainer()->get(Connections::class),
+            $this->createStub(MessageBusInterface::class),
+            $this->createStub(SearchProviderInterface::class),
+            new NullLogger(),
+            $this->storagePath,
+        );
+        $reconciler->reconcileEffects();
+        $recording = $this->fixtures()->recordingById($recording->id);
 
         return $recording;
     }
 
-    private function createRecording(EntityManagerInterface $em): Recording
+    private function createRecording(): Recording
     {
-        $user = new User();
-        $user->setEmail('handler@example.com');
-        $user->setDisplayName('Handler Test');
-        $user->setPassword('irrelevant');
-        $em->persist($user);
-
-        $recording = new Recording();
-        $recording->setOwner($user);
-        $recording->setTitle('');
-        $recording->setMimeType('audio/webm');
-        $recording->setFileSizeBytes(1234);
-        $recording->setStatus(RecordingStatus::Pending);
-        $recording->setAudioFilePath($recording->getId() . '.webm');
-        $em->persist($recording);
-        $em->flush();
-
+        $user = $this->fixtures()->user(email: 'handler@example.com', name: 'Handler Test');
+        $recording = $this->fixtures()->recording($user, ['title' => '', 'status' => 'pending', 'file_size_bytes' => 1234, 'transcription' => null]);
         file_put_contents($this->audioPathFor($recording), 'not really audio');
-
         return $recording;
     }
 
     private function audioPathFor(Recording $recording): string
     {
-        return $this->storagePath . '/' . $recording->getAudioFilePath();
+        return $this->storagePath . '/' . $recording->audioFilePath;
     }
 }

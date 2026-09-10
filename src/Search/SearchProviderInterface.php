@@ -2,8 +2,8 @@
 
 namespace App\Search;
 
-use App\Entity\Recording;
-use App\Entity\User;
+use App\Model\Recording;
+use App\Model\User;
 
 interface SearchProviderInterface
 {
@@ -14,5 +14,5 @@ interface SearchProviderInterface
 
     public function index(Recording $recording): void;
 
-    public function remove(Recording $recording): void;
+    public function remove(string $id): void;
 }

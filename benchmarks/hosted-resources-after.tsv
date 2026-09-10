@@ -1,0 +1,8 @@
+App or service	Size	CPU type	CPU	Memory (MB)	Disk (MB)	Instances
+app	0.5	shared	0.5	224	512	1
+app--reconciliation	0.5	shared	0.5	224		1
+app--transcription	0.5	shared	0.5	224		1
+audio-storage	0.5	shared	0.5	1408	512	1
+db	0.5	shared	0.5	1408	512	1
+mercure	0.5	shared	0.5	1088	512	1
+vault_kms	0.5	shared	0.5	1408	512	1
