@@ -96,15 +96,6 @@ applications:
         memory_limit: 256M
 
     workers:
-      reconciliation:
-        commands:
-          start: php bin/console app:reconcile-work
-        mounts:
-          '/var': { source: storage, source_path: var }
-          '/storage/audio':
-            source: service
-            service: audio-storage
-            source_path: audio
       transcription:
         commands:
           start: php bin/console messenger:consume async --time-limit=3600 --memory-limit=256M

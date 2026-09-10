@@ -198,7 +198,7 @@ Keep the existing PL/pgSQL search and Messenger notification functions, moving t
 
 ## External effects and ORM integration
 
-The database owns desired state; PHP performs external effects. One supervised `app:reconcile-work` process handles recovery for all domains. It reconciles on startup, on notifications, and after a bounded wait (initially at most 60 seconds). A notification is a wake-up hint; missing one cannot lose work. Each pass uses bounded batches so a failing effect cannot prevent other work from progressing.
+The database owns desired state; PHP performs external effects. The existing supervised Messenger transcription worker handles recovery for all domains. It reconciles on startup, on notifications, and after a bounded wait (60 seconds while idle; while busy, at the next message boundary after a minute). A notification is a wake-up hint; missing one cannot lose work. Each pass uses bounded batches so a failing effect cannot prevent other work from progressing.
 
 | Observable state | Reconciliation action |
 | --- | --- |
@@ -208,7 +208,7 @@ The database owns desired state; PHP performs external effects. One supervised `
 | Old unreferenced audio file | Remove only after the upload grace period and after excluding an active uploader, as described below. |
 | Expired/revoked login session past cleanup retention | Delete the row; expiry checks already made it invalid, so cleanup timing has no authorization effect. |
 
-The reconciler dispatches through the existing Messenger transport and performs short cleanup effects. Long transcription runs in the existing transcription worker; inline chat remains in the request process. Recovery is a single lifecycle mechanism, not separate cron jobs for every failure case. Worker-only database routines select/claim due work and finalize token-matched outcomes; HTTP endpoints never receive those permissions.
+The reconciler dispatches through the existing Messenger transport and performs short cleanup effects. Reconciliation and transcription share the existing worker process, so cleanup waits for an active transcription to finish; inline chat remains in the request process. Recovery is a single lifecycle mechanism, not separate cron jobs for every failure case. Worker-only database routines select/claim due work and finalize token-matched outcomes; HTTP endpoints never receive those permissions.
 
 Creation persists the pending recording and usage receipt atomically; that row is enough to rediscover transcription even if the request dies before dispatch. Completion/deletion persists `external_work` in the same transaction as the domain change. Keep that small outbox mandatory for effects whose intent would otherwise disappear. Do not store a second transcription job state in it or put PHP/Messenger serialization in the domain contract.
 
