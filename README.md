@@ -204,6 +204,7 @@ The `.upsun/config.yaml` defines the full deployment:
 - **Web application**: PHP 8.4 with PHP-FPM
 - **Transcription worker**: Consumes the `async` Messenger transport — runs OpenAI Whisper transcription outside the HTTP request path
 - **Weekly CI cron**: Runs `app:ci-run` — creates an Symfony Cloud environment, updates dependencies, runs `phpunit`. Auto-merges security fixes; sends an email with a merge link for non-security updates. On failure, sends the activity log to OpenAI for root-cause analysis and emails the results
+- CI environments inherit the parent's resource allocations for the test run. After success or failure, any remaining CI environment is deactivated: its database and files are removed, while the Git branch remains for review until the next run's cleanup.
 - **PostgreSQL 16**: Primary database
 - **Mercure**: Managed real-time hub (transcription status + chat streaming)
 - **Network storage**: Shared audio file storage
