@@ -3,6 +3,8 @@
 namespace App\Command;
 
 use Platformsh\Client\Connection\Connector;
+use Platformsh\Client\Model\Environment;
+use Platformsh\Client\Model\Result;
 use Platformsh\Client\PlatformClient;
 use Psr\Log\LoggerInterface;
 use Symfony\AI\Platform\Message\Content\Text;
@@ -57,11 +59,7 @@ class CiRunCommand extends Command
         $this->logger->info('Starting CI run', ['branch' => $branchName]);
         $io->info('Starting CI run on branch ' . $branchName);
 
-        $connector = new Connector([
-            'api_url' => 'https://api.upsun.com',
-            'token_url' => 'https://auth.api.platform.sh/oauth2/token',
-        ]);
-        $connector->setApiToken($this->upsunApiToken, 'exchange');
+        $connector = $this->createConnector();
         $client = new PlatformClient($connector);
 
         $project = $client->getProject($projectId);
@@ -70,6 +68,7 @@ class CiRunCommand extends Command
             return Command::FAILURE;
         }
 
+        $branchAttempted = false;
         try {
             $mainEnv = $project->getEnvironment('main');
             if ($mainEnv === false) {
@@ -82,13 +81,28 @@ class CiRunCommand extends Command
             // create will remain after this command finishes.
             $this->cleanupOldCiEnvironments($project, $connector, $io);
 
-            // 1. Create branch — WITHOUT cloning the parent's data (3rd arg = false).
+            // 1. Create a branch without cloning the parent's data.
             // This task runs on main; cloning would "take a temporary backup of the parent
             // environment", which redeploys main and kills this task (tasks die when their
             // environment redeploys). CI doesn't need main's data anyway — the test
             // bootstrap resets the schema and creates its own — so skip the clone.
+            // Tests run on the first deployment: inherit resources before it starts.
             $io->info('Creating branch...');
-            $activity = $mainEnv->branch($branchName, $branchName, false);
+            $branchAttempted = true;
+            // The installed client's branch() does not expose resource initialization.
+            $response = $connector->getClient()->post($mainEnv->getLink('#branch'), ['json' => [
+                'name' => $branchName,
+                'title' => $branchName,
+                'clone_parent' => false,
+                'type' => 'development',
+                'resources' => ['init' => 'parent'],
+            ]]);
+            $result = new Result(json_decode((string) $response->getBody(), true, 512, JSON_THROW_ON_ERROR), $mainEnv->getUri(), $connector->getClient(), Environment::class);
+            $activities = $result->getActivities();
+            if (count($activities) !== 1) {
+                throw new \RuntimeException('Expected one branch activity.');
+            }
+            $activity = $activities[0];
             $activity->wait(null, null, 5);
             $activity->refresh();
             if (!\in_array($activity->result, ['success', 'warning'], true)) {
@@ -211,18 +225,32 @@ class CiRunCommand extends Command
                 sprintf("Branch: %s\nError: %s", $branchName, $e->getMessage()),
             );
 
-            // Attempt cleanup
-            try {
-                $ciEnv = $project->getEnvironment($branchName);
-                if ($ciEnv !== false) {
-                    $this->deleteEnvironment($ciEnv, $connector);
-                }
-            } catch (\Throwable) {
-                // ignore cleanup failures
-            }
-
             return Command::FAILURE;
+        } finally {
+            // All exit paths release CI resources while retaining unmerged code.
+            try {
+                $ciEnv = $branchAttempted ? $project->getEnvironment($branchName) : false;
+                if ($ciEnv !== false) {
+                    $this->deactivateEnvironment($ciEnv, $connector);
+                    $io->info('CI environment deactivated; Git branch retained.');
+                }
+            } catch (\Throwable $e) {
+                $io->error('Could not deactivate CI environment: ' . $e->getMessage());
+                $this->logger->error('Failed to deactivate CI environment', ['branch' => $branchName, 'error' => $e->getMessage()]);
+                $this->notify('CI cleanup failed', sprintf("Branch %s may still be consuming resources.\n\nError: %s", $branchName, $e->getMessage()));
+                return Command::FAILURE;
+            }
         }
+    }
+
+    protected function createConnector(): Connector
+    {
+        $connector = new Connector([
+            'api_url' => 'https://api.upsun.com',
+            'token_url' => 'https://auth.api.platform.sh/oauth2/token',
+        ]);
+        $connector->setApiToken($this->upsunApiToken, 'exchange');
+        return $connector;
     }
 
     private function cleanupOldCiEnvironments(mixed $project, Connector $connector, SymfonyStyle $io): void
@@ -246,30 +274,38 @@ class CiRunCommand extends Command
     }
 
     /**
-     * Delete an environment, handling the 'paused' state.
+     * Deactivate an environment, handling the 'paused' state.
      *
      * The platformsh client's isActive() treats only status === 'active' as active, so
      * deactivate() refuses to act on a 'paused' environment — yet the API will not delete
      * a non-inactive environment either. Paused leftovers therefore accumulated. We hit
-     * the #deactivate operation directly (paused environments still expose it) and poll
-     * until the environment reports inactive before deleting.
+     * the #deactivate operation directly (paused environments still expose it), then
+     * verify that the environment is inactive after the activity completes.
      */
-    private function deleteEnvironment(object $env, Connector $connector): void
+    private function deactivateEnvironment(object $env, Connector $connector): void
     {
         $env->refresh();
-
-        if ((string) ($env->status ?? '') !== 'inactive' && $env->hasLink('#deactivate')) {
-            $connector->getClient()->post($env->getLink('#deactivate'));
-
-            for ($i = 0; $i < 60; ++$i) {
-                sleep(5);
-                $env->refresh();
-                if ((string) ($env->status ?? '') === 'inactive') {
-                    break;
-                }
+        if ((string) $env->status === 'inactive') {
+            return;
+        }
+        $response = $connector->getClient()->post($env->getLink('#deactivate'));
+        $result = new Result(json_decode((string) $response->getBody(), true, 512, JSON_THROW_ON_ERROR), $env->getUri(), $connector->getClient(), Environment::class);
+        foreach ($result->getActivities() as $activity) {
+            $activity->wait(null, null, 5);
+            $activity->refresh();
+            if (!\in_array($activity->result, ['success', 'warning'], true)) {
+                throw new \RuntimeException('CI environment deactivation failed.');
             }
         }
+        $env->refresh();
+        if ((string) $env->status !== 'inactive') {
+            throw new \RuntimeException('CI environment is still active after deactivation.');
+        }
+    }
 
+    private function deleteEnvironment(object $env, Connector $connector): void
+    {
+        $this->deactivateEnvironment($env, $connector);
         $env->delete();
     }
 
