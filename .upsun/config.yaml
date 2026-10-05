@@ -13,7 +13,7 @@ applications:
             printf '%s\n' "$out"
             if ! git diff --quiet composer.lock; then
               changes="$(printf '%s\n' "$out" | sed -nE 's/^[[:space:]]*- (Upgrading|Downgrading|Locking|Removing) (.+)$/  - \1 \2/p')"
-              git add composer.lock
+              git add composer.json composer.lock
               git commit -m "Update Composer dependencies" -m "${changes:-Refreshed composer.lock}"
             fi
 
